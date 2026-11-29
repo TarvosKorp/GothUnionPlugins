@@ -25,10 +25,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path Bin, PDB | Out-Null
           $variants = @(
-            @{ cfg = 'G1 MT Release';  dll = 'zSamplePluginG1' },
-            @{ cfg = 'G1A MT Release'; dll = 'zSamplePluginG1A' },
-            @{ cfg = 'G2 MT Release';  dll = 'zSamplePluginG2' },
-            @{ cfg = 'G2A MT Release'; dll = 'zSamplePluginG2A' }
+            @{ cfg = 'G1 MT Release';  dll = 'zFirstPersonG1' },
+            @{ cfg = 'G1A MT Release'; dll = 'zFirstPersonG1A' },
+            @{ cfg = 'G2 MT Release';  dll = 'zFirstPersonG2' },
+            @{ cfg = 'G2A MT Release'; dll = 'zFirstPersonG2A' }
           )
           foreach ($v in $variants) {
             msbuild GothPlugin.vcxproj /m `
@@ -39,16 +39,22 @@ jobs:
               "/p:SolutionDir=$($PWD.Path)\"
           }
 
-      - name: Include zSamplePlugin Union menu configuration
+      - name: Include zFirstPerson Union menu configuration
         shell: pwsh
         run: |
-          Copy-Item -Force 'Plugin.d' 'Bin/zSamplePlagin.d'
+          Copy-Item -Force 'Plugin.d' 'Bin/zFirstPerson.d'
+
+      - name: Include G1FirstPerson configuration
+        shell: pwsh
+        run: |
+          Copy-Item -Force 'G1FirstPerson.ini' 'Bin/G1FirstPerson.ini'
 
       - name: Upload DLLs (one archive)
         uses: actions/upload-artifact@v4
         with:
-          name: zSamplePlugin-all-dlls
+          name: zFirstPerson-all-dlls
           path: |
             Bin/*.dll
-            Bin/zSamplePlagin.d
+            Bin/zFirstPerson.d
+            Bin/G1FirstPerson.ini
           if-no-files-found: error

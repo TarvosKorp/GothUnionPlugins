@@ -30,19 +30,25 @@ jobs:
             "/p:Configuration=G1 MT Release" `
             /p:Platform=Win32 `
             /p:PlatformToolset=v143 `
-            "/p:TargetName=zSamplePluginG1" `
+            "/p:TargetName=zFirstPersonG1" `
             "/p:SolutionDir=$($PWD.Path)\"
 
-      - name: Include zSamplePlugin Union menu configuration
+      - name: Include zFirstPerson Union menu configuration
         shell: pwsh
         run: |
-          Copy-Item -Force 'Plugin.d' 'Bin/zSamplePlagin.d'
+          Copy-Item -Force 'Plugin.d' 'Bin/zFirstPerson.d'
+
+      - name: Include G1FirstPerson configuration
+        shell: pwsh
+        run: |
+          Copy-Item -Force 'G1FirstPerson.ini' 'Bin/G1FirstPerson.ini'
 
       - name: Upload DLL
         uses: actions/upload-artifact@v4
         with:
-          name: zSamplePlugin-G1-dll
+          name: zFirstPerson-G1-dll
           path: |
             Bin/*.dll
-            Bin/zSamplePlagin.d
+            Bin/zFirstPerson.d
+            Bin/G1FirstPerson.ini
           if-no-files-found: error

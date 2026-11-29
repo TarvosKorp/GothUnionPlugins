@@ -28,19 +28,25 @@ jobs:
             "/p:Configuration=MP x4 MT Release" `
             /p:Platform=Win32 `
             /p:PlatformToolset=v143 `
-            "/p:TargetName=zSamplePlugin" `
+            "/p:TargetName=zFirstPerson" `
             "/p:SolutionDir=$($PWD.Path)\"
 
-      - name: Include zSamplePlugin Union menu configuration
+      - name: Include zFirstPerson Union menu configuration
         shell: pwsh
         run: |
-          Copy-Item -Force 'Plugin.d' 'Bin/zSamplePlagin.d'
+          Copy-Item -Force 'Plugin.d' 'Bin/zFirstPerson.d'
+
+      - name: Include G1FirstPerson configuration
+        shell: pwsh
+        run: |
+          Copy-Item -Force 'G1FirstPerson.ini' 'Bin/G1FirstPerson.ini'
 
       - name: Upload DLL
         uses: actions/upload-artifact@v4
         with:
-          name: zSamplePlugin-M4-dll
+          name: zFirstPerson-M4-dll
           path: |
             Bin/*.dll
-            Bin/zSamplePlagin.d
+            Bin/zFirstPerson.d
+            Bin/G1FirstPerson.ini
           if-no-files-found: error

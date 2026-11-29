@@ -1,21 +1,21 @@
-// zSamplePlugin — minimal Union SDK plugin template.
+// zFirstPerson — minimal Union SDK plugin template.
 // Add plugin-specific headers, state, hooks and logic as needed.
 
 namespace GOTHIC_ENGINE {
 
-static bool g_samplePluginEnabled = true;
+static bool g_firstPersonPluginEnabled = true;
 
 void Game_Entry() {}
 
-int Change_SamplePluginEnabled(zCOptionEntry& entry) {
-    g_samplePluginEnabled = entry.varValueTemp.ToInt32() != 0;
+int Change_FirstPersonPluginEnabled(zCOptionEntry& entry) {
+    g_firstPersonPluginEnabled = entry.varValueTemp.ToInt32() != 0;
     return 0;
 }
 
 void Game_Init() {
     if (!zoptions) return;
-    zoptions->InsertChangeHandler("zSamplePlugin", "Enabled", Change_SamplePluginEnabled);
-    g_samplePluginEnabled = zoptions->ReadInt("zSamplePlugin", "Enabled", 1) != 0;
+    zoptions->InsertChangeHandler("zFirstPerson", "Enabled", Change_FirstPersonPluginEnabled);
+    g_firstPersonPluginEnabled = zoptions->ReadInt("zFirstPerson", "Enabled", 1) != 0;
 }
 void Game_Exit() {}
 

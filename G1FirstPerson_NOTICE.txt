@@ -1,0 +1,1 @@
+The first-person camera implementation is adapted from G1FirstPerson by Gustavo Moreira (copyright 2023 Piotr Macha; copyright 2026 Gustavo Moreira), licensed under the MIT License. Source: https://github.com/GustavoMoreiraaa/G1FirstPerson.
