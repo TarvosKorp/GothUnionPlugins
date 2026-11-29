@@ -41,6 +41,12 @@ jobs:
         run: |
           Copy-Item -Force 'G1FirstPerson.ini' 'Bin/G1FirstPerson.ini'
 
+      - name: Include third-party license and attribution
+        shell: pwsh
+        run: |
+          Copy-Item -Force 'G1FirstPerson_LICENSE.txt' 'Bin/G1FirstPerson_LICENSE.txt'
+          Copy-Item -Force 'G1FirstPerson_NOTICE.txt' 'Bin/G1FirstPerson_NOTICE.txt'
+
       - name: Upload DLL
         uses: actions/upload-artifact@v4
         with:
@@ -49,4 +55,6 @@ jobs:
             Bin/*.dll
             Bin/zFirstPerson.d
             Bin/G1FirstPerson.ini
+            Bin/G1FirstPerson_LICENSE.txt
+            Bin/G1FirstPerson_NOTICE.txt
           if-no-files-found: error
