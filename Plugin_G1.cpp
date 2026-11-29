@@ -1292,7 +1292,7 @@ namespace FirstPerson
 			const int count = model->nodeList.GetNumInList();
 			if (count <= 0 || count > 4096 ||
 				!IsReadableMemory(
-					model->nodeList.parray,
+					model->nodeList.GetArray(),
 					sizeof(zCModelNodeInst*) *
 						static_cast<size_t>(count)))
 				return false;
@@ -1315,7 +1315,7 @@ namespace FirstPerson
 				count <= 1024 &&
 				(count == 0 ||
 					IsReadableMemory(
-						model->attachedVobList.parray,
+						model->attachedVobList.GetArray(),
 						sizeof(zCModel::zTMdl_NodeVobAttachment) *
 							static_cast<size_t>(count)));
 		}
