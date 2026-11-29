@@ -128,7 +128,7 @@ namespace FirstPerson
 
 		enum class ConsumptionKind
 		{
-			None,
+			NoneValue,
 			Eating,
 			Drinking,
 			Potion,
@@ -137,7 +137,7 @@ namespace FirstPerson
 
 		enum class SafeInteractionType
 		{
-			None,
+			NoneValue,
 			Pickup,
 			Food,
 			Drink,
@@ -155,7 +155,7 @@ namespace FirstPerson
 		{
 			oCNpc* owner = nullptr;
 			oCItem* item = nullptr;
-			ConsumptionKind kind = ConsumptionKind::None;
+			ConsumptionKind kind = ConsumptionKind::NoneValue;
 			int instance = -1;
 			int mainFlag = 0;
 			int flags = 0;
@@ -167,7 +167,7 @@ namespace FirstPerson
 		struct SafeInteractionState
 		{
 			bool active = false;
-			SafeInteractionType type = SafeInteractionType::None;
+			SafeInteractionType type = SafeInteractionType::NoneValue;
 			oCNpc* owner = nullptr;
 			const void* object = nullptr;
 			unsigned long long startFrame = 0;
@@ -184,7 +184,7 @@ namespace FirstPerson
 
 		enum class PlayerVisualMode
 		{
-			None,
+			NoneValue,
 			EntireBody,
 			SelectiveHead
 		};
@@ -295,8 +295,8 @@ namespace FirstPerson
 			int itemInstance = -1;
 			int itemMainFlag = 0;
 			int itemFlags = 0;
-			SafeInteractionType rawType = SafeInteractionType::None;
-			SafeInteractionType effectiveType = SafeInteractionType::None;
+			SafeInteractionType rawType = SafeInteractionType::NoneValue;
+			SafeInteractionType effectiveType = SafeInteractionType::NoneValue;
 			bool rawRecognized = false;
 			bool rawEnabled = false;
 			bool rawUnknownInteraction = false;
@@ -313,7 +313,7 @@ namespace FirstPerson
 
 		enum class BlockReason
 		{
-			None,
+			NoneValue,
 			NotRequested,
 			IncompatibleExecutable,
 			HookUnavailable,
@@ -405,7 +405,7 @@ namespace FirstPerson
 		zCModelNodeInst* visualJawsNode = nullptr;
 		zCVisual* originalHeadVisual = nullptr;
 		bool visualOwnerRetained = false;
-		PlayerVisualMode playerVisualMode = PlayerVisualMode::None;
+		PlayerVisualMode playerVisualMode = PlayerVisualMode::NoneValue;
 		std::vector<HiddenHeadAttachment> hiddenHeadAttachments;
 		BodyDebugSnapshot bodyDebugSnapshot;
 		PositionDebugSnapshot positionDebugSnapshot;
@@ -618,7 +618,7 @@ namespace FirstPerson
 		{
 			switch (reason)
 			{
-			case BlockReason::None:
+			case BlockReason::NoneValue:
 				return "ready";
 			case BlockReason::NotRequested:
 				return "disabled by user";
@@ -1591,7 +1591,7 @@ namespace FirstPerson
 
 		void ClearPlayerVisualState()
 		{
-			playerVisualMode = PlayerVisualMode::None;
+			playerVisualMode = PlayerVisualMode::NoneValue;
 			visualOwner = nullptr;
 			visualModel = nullptr;
 			visualHeadNode = nullptr;
@@ -1610,7 +1610,7 @@ namespace FirstPerson
 
 		void RestorePlayerVisuals()
 		{
-			if (playerVisualMode == PlayerVisualMode::None)
+			if (playerVisualMode == PlayerVisualMode::NoneValue)
 				return;
 
 			if (playerVisualMode == PlayerVisualMode::EntireBody)
@@ -2156,7 +2156,7 @@ namespace FirstPerson
 		ConsumptionKind ClassifyConsumptionItem(const oCItem* item)
 		{
 			if (!IsReadable(item))
-				return ConsumptionKind::None;
+				return ConsumptionKind::NoneValue;
 			if ((item->mainflag & ITM_CAT_POTION) != 0)
 				return ConsumptionKind::Potion;
 			if ((item->flags & ITM_FLAG_DRINK) != 0)
@@ -2210,7 +2210,7 @@ namespace FirstPerson
 		{
 			item = nullptr;
 			if (!IsReadable(owner))
-				return ConsumptionKind::None;
+				return ConsumptionKind::NoneValue;
 
 			if (bodyState == BS_ITEMINTERACT &&
 				IsReadable(owner->interactItem))
@@ -2221,7 +2221,7 @@ namespace FirstPerson
 
 			const ULONGLONG now = GetTickCount64();
 			if (consumptionTracker.owner == owner &&
-				consumptionTracker.kind != ConsumptionKind::None &&
+				consumptionTracker.kind != ConsumptionKind::NoneValue &&
 				now >= consumptionTracker.lastSeen &&
 				now - consumptionTracker.lastSeen <=
 					ConsumptionTrackerGraceMilliseconds)
@@ -2229,7 +2229,7 @@ namespace FirstPerson
 				return consumptionTracker.kind;
 			}
 
-			return ConsumptionKind::None;
+			return ConsumptionKind::NoneValue;
 		}
 
 		void CollectActiveAnimationNames(
@@ -2334,7 +2334,7 @@ namespace FirstPerson
 			case ConsumptionKind::Potion:
 				return SafeInteractionType::Potion;
 			default:
-				return SafeInteractionType::None;
+				return SafeInteractionType::NoneValue;
 			}
 		}
 
@@ -2411,17 +2411,17 @@ namespace FirstPerson
 		{
 			const SafeInteractionType consumption =
 				ToSafeInteractionType(ClassifyConsumptionItem(item));
-			if (consumption != SafeInteractionType::None)
+			if (consumption != SafeInteractionType::NoneValue)
 				return consumption;
 			if (!IsReadable(item))
-				return SafeInteractionType::None;
+				return SafeInteractionType::NoneValue;
 
 			const zSTRING scheme = item->GetSchemeName();
 			if (EqualsCaseInsensitive(scheme.ToChar(), "JOINT"))
 				return SafeInteractionType::Smoking;
 			if (IsKnownMapInstance(item))
 				return SafeInteractionType::Map;
-			return SafeInteractionType::None;
+			return SafeInteractionType::NoneValue;
 		}
 
 		SafeInteractionType ClassifySafeMob(
@@ -2430,7 +2430,7 @@ namespace FirstPerson
 		{
 			container = nullptr;
 			if (!IsReadable(mob))
-				return SafeInteractionType::None;
+				return SafeInteractionType::NoneValue;
 
 			container = zDYNAMIC_CAST<oCMobContainer>(mob);
 			if (IsReadable(container))
@@ -2454,7 +2454,7 @@ namespace FirstPerson
 				EqualsCaseInsensitive(name, "GROUND") ||
 				EqualsCaseInsensitive(name, "THRONE"))
 				return SafeInteractionType::Sitting;
-			return SafeInteractionType::None;
+			return SafeInteractionType::NoneValue;
 		}
 
 		bool HasSafeInteractionAnimation(
@@ -2766,13 +2766,13 @@ namespace FirstPerson
 				ClearSafeInteraction(
 					"unrecognized item or mob interaction",
 					true);
-				return SafeInteractionType::None;
+				return SafeInteractionType::NoneValue;
 			}
 
 			if (rawRecognized)
 			{
 				if (!IsSafeInteractionEnabled(rawType))
-				return SafeInteractionType::None;
+				return SafeInteractionType::NoneValue;
 
 				const bool newSequence =
 					!safeInteraction.active ||
@@ -2813,7 +2813,7 @@ namespace FirstPerson
 			}
 
 			if (!safeInteraction.active)
-				return SafeInteractionType::None;
+				return SafeInteractionType::NoneValue;
 
 			safeInteractionFrameContext.interactionAnimationActive =
 				HasSafeInteractionAnimation(
@@ -2867,7 +2867,7 @@ namespace FirstPerson
 			{
 				ClearSafeInteraction(
 					"stable normal state completed exit grace");
-				return SafeInteractionType::None;
+				return SafeInteractionType::NoneValue;
 			}
 
 			return safeInteraction.type;
@@ -2885,7 +2885,7 @@ namespace FirstPerson
 			const SafeInteractionType effectiveType =
 				safeInteraction.active
 					? safeInteraction.type
-					: SafeInteractionType::None;
+					: SafeInteractionType::NoneValue;
 			const bool changed =
 				!interactionDebugSnapshot.initialized ||
 				interactionDebugSnapshot.hardSuspension !=
@@ -3105,7 +3105,7 @@ namespace FirstPerson
 				IsReadable(interactMob);
 
 			SafeInteractionType rawType =
-				SafeInteractionType::None;
+				SafeInteractionType::NoneValue;
 			bool rawRecognized = false;
 			bool rawUnknownInteraction = false;
 			const void* rawObject = nullptr;
@@ -3115,7 +3115,7 @@ namespace FirstPerson
 					interactMob,
 					safeInteractionFrameContext.container);
 				rawRecognized =
-					rawType != SafeInteractionType::None;
+					rawType != SafeInteractionType::NoneValue;
 				rawUnknownInteraction = !rawRecognized;
 				rawObject = interactMob;
 			}
@@ -3142,7 +3142,7 @@ namespace FirstPerson
 					rawType = ClassifySafeItem(
 						safeInteractionFrameContext.item);
 					rawRecognized =
-						rawType != SafeInteractionType::None;
+						rawType != SafeInteractionType::NoneValue;
 					rawUnknownInteraction =
 						bodyState == BS_ITEMINTERACT &&
 						!rawRecognized;
@@ -3163,7 +3163,7 @@ namespace FirstPerson
 						ToSafeInteractionType(
 							consumptionKind);
 					rawRecognized =
-						rawType != SafeInteractionType::None;
+						rawType != SafeInteractionType::NoneValue;
 					if (rawRecognized)
 					{
 						if (IsReadable(consumptionItem))
@@ -3211,7 +3211,7 @@ namespace FirstPerson
 					bodyState <= BS_PICKPOCKET);
 			const bool safeInteractionWhitelisted =
 				safeInteraction.active &&
-				effectiveType != SafeInteractionType::None;
+				effectiveType != SafeInteractionType::NoneValue;
 			const bool inventoryBlocked =
 				player->openinventory &&
 				(!safeInteractionWhitelisted ||
@@ -3265,7 +3265,7 @@ namespace FirstPerson
 			if (!RefreshHeadNode(player))
 				return BlockReason::HeadNodeUnavailable;
 
-			return BlockReason::None;
+			return BlockReason::NoneValue;
 		}
 
 		void Apply(zCAICamera* camera)
@@ -3321,7 +3321,7 @@ namespace FirstPerson
 			const BlockReason reason = EvaluateContext(camera);
 			SetReason(reason);
 
-			if (reason != BlockReason::None)
+			if (reason != BlockReason::NoneValue)
 			{
 				ClearSafeInteraction(
 					GetBlockReasonText(reason),
