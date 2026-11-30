@@ -29,6 +29,10 @@ static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
 
+// Eye point relative to BIP01 HEAD (the neck pivot): up and slightly back.
+static const float kEyeHeight = 11.0f;
+static const float kEyeBack = 3.0f;
+
 static void UpdatePitchInput() {
     float mouseX = 0.0f;
     float mouseY = 0.0f;
@@ -139,13 +143,21 @@ static void ApplyHeadCamera(
         npc->GetTrafoModelNodeToWorld(g_head.node);
     const Gothic_I_Classic::zVEC3 headPos = headWorld.GetTranslation();
 
-    // Yaw: horizontal facing of the player.
-    Gothic_I_Classic::zVEC3 forward = npc->GetAtVectorWorld();
+    // Yaw: horizontal direction the head points. The vob's trafo does not
+    // follow animated turns (mob use, beds), the head node does.
+    Gothic_I_Classic::zVEC3 forward = headWorld.GetAtVector();
     forward[VY] = 0.0f;
-    const float forwardLen = std::sqrt(
+    float forwardLen = std::sqrt(
         forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
-    if (forwardLen < 1e-6f)
-        return;
+    if (forwardLen < 0.2f) {
+        // Head pointing straight up or down: fall back to the body facing.
+        forward = npc->GetAtVectorWorld();
+        forward[VY] = 0.0f;
+        forwardLen = std::sqrt(
+            forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
+        if (forwardLen < 1e-6f)
+            return;
+    }
     forward[VX] /= forwardLen;
     forward[VZ] /= forwardLen;
 
@@ -174,7 +186,11 @@ static void ApplyHeadCamera(
     cameraWorld.SetRightVector(right);
     cameraWorld.SetUpVector(up);
     cameraWorld.SetAtVector(at);
-    cameraWorld.SetTranslation(headPos);
+    Gothic_I_Classic::zVEC3 eyePos = headPos;
+    eyePos[VX] -= forward[VX] * kEyeBack;
+    eyePos[VY] += kEyeHeight;
+    eyePos[VZ] -= forward[VZ] * kEyeBack;
+    cameraWorld.SetTranslation(eyePos);
     camVob->SetTrafoObjToWorld(cameraWorld);
 }
 
