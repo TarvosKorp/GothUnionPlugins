@@ -1,7 +1,8 @@
-// zFirstPerson — minimal native first-person toggle for Gothic II Addon.
+// zFirstPerson — native first-person toggle for Gothic II Addon.
 namespace GOTHIC_ENGINE {
 
 static bool g_nativeFirstPersonActive = false;
+static int g_firstPersonLockDelay = 0;
 
 static void SetNativeFirstPerson(bool enabled) {
     Gothic_II_Addon::zCAICamera* camera =
@@ -9,10 +10,18 @@ static void SetNativeFirstPerson(bool enabled) {
     if (!camera) return;
 
     if (enabled) {
-        Gothic_II_Addon::zCAICamera::bCamChanges = 0;
+        // Let the engine process the requested mode before locking camera changes.
+        Gothic_II_Addon::zCAICamera::bCamChanges = 1;
         camera->AI_FirstPerson();
-        Gothic_II_Addon::zCAICamera::bCamChanges = 0;
+
+        // CAMMODFIRSTPERSON uses veloTrans=35 in the current G2A Caminst.
+        // Override the runtime values so the camera reaches its target in one update.
+        camera->veloTrans = 10000.0f;
+        camera->veloRot = 10000.0f;
+
+        g_firstPersonLockDelay = 1;
     } else {
+        g_firstPersonLockDelay = 0;
         camera->AI_Normal();
         Gothic_II_Addon::zCAICamera::bCamChanges = 1;
     }
@@ -23,6 +32,7 @@ static void SetNativeFirstPerson(bool enabled) {
 void Game_Entry() {}
 void Game_Init() {
     g_nativeFirstPersonActive = false;
+    g_firstPersonLockDelay = 0;
 }
 void Game_Exit() {
     if (g_nativeFirstPersonActive)
@@ -30,6 +40,12 @@ void Game_Exit() {
 }
 void Game_PreLoop() {}
 void Game_Loop() {
+    if (g_firstPersonLockDelay > 0) {
+        --g_firstPersonLockDelay;
+        if (g_firstPersonLockDelay == 0)
+            Gothic_II_Addon::zCAICamera::bCamChanges = 0;
+    }
+
     if (!Gothic_II_Addon::zinput) return;
     if (!Gothic_II_Addon::zinput->KeyToggled(KEY_HOME)) return;
 
@@ -42,11 +58,20 @@ TSaveLoadGameInfo& SaveLoadGameInfo = UnionCore::SaveLoadGameInfo;
 
 void Game_SaveBegin() {}
 void Game_SaveEnd() {}
-void Game_LoadBegin_NewGame() { g_nativeFirstPersonActive = false; }
+void Game_LoadBegin_NewGame() {
+    g_nativeFirstPersonActive = false;
+    g_firstPersonLockDelay = 0;
+}
 void Game_LoadEnd_NewGame() {}
-void Game_LoadBegin_SaveGame() { g_nativeFirstPersonActive = false; }
+void Game_LoadBegin_SaveGame() {
+    g_nativeFirstPersonActive = false;
+    g_firstPersonLockDelay = 0;
+}
 void Game_LoadEnd_SaveGame() {}
-void Game_LoadBegin_ChangeLevel() { g_nativeFirstPersonActive = false; }
+void Game_LoadBegin_ChangeLevel() {
+    g_nativeFirstPersonActive = false;
+    g_firstPersonLockDelay = 0;
+}
 void Game_LoadEnd_ChangeLevel() {}
 void Game_LoadBegin_Trigger() {}
 void Game_LoadEnd_Trigger() {}
