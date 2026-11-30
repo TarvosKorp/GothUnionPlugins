@@ -38,8 +38,8 @@ static float g_pitchDegrees = 0.0f;
 
 // Camera offsets, as in Plugin_G1_other.cpp. The height is applied on top of
 // the smoothed head offset; the forward offset is along the horizontal view.
-static const float kCameraHeightOffset = 9.0f;
-static const float kCameraForwardOffset = 2.0f;
+static const float kCameraHeightOffset = 11.0f;
+static const float kCameraForwardOffset = 4.0f;
 
 // Neck compensation: while looking down between the start and full pitch, the
 // camera moves forward by up to kNeckForwardMaximum (smoothstep).
@@ -67,8 +67,8 @@ static const float kYawInfluenceCombat = 0.0f;     // melee and ranged combat
 static const float kYawInfluenceSmoothing = 0.05f; // per-frame blend of the weight
 
 // Horizontal FOV in first-person. Plugin_G1_other.cpp uses 120; this plugin
-// uses 125. Vertical FOV follows from the viewport aspect.
-static const float kHorizontalFovDegrees = 125.0f;
+// uses 110. Vertical FOV follows from the viewport aspect.
+static const float kHorizontalFovDegrees = 110.0f;
 static const float kFovToleranceDegrees = 0.01f;
 static const float kPiValue = 3.14159265358979f;
 
