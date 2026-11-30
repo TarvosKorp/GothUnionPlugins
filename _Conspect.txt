@@ -1,52 +1,34 @@
-# G2A camera reverse-engineering notes
+# zFirstPerson — актуальная техническая сводка
 
-## Runtime discovery (2026-11-30)
-Observed sequence: initial mode CAMMODNORMAL / bCamChanges=1; after the F side effect while typing firstperson, mode CAMMODFIRSTPERSON / bCamChanges=1; after executing firstperson, mode remains CAMMODFIRSTPERSON / bCamChanges=0; after pressing [, mode remains CAMMODFIRSTPERSON / bCamChanges=1.
+## Цель
+Единый управляемый FP для Gothic 1 Classic и Gothic 2A: тело видно, голова скрыта; без Marvin и штатных переключателей.
 
-Strong working interpretation: firstperson establishes a persistent FP state by disabling automatic camera-mode changes. [ restores automatic changes; it does not immediately change curcammode. The previous assumption that [ directly switches to third person was incorrect. The firstPerson field remained 0 even while curcammode was CAMMODFIRSTPERSON, so it is not a reliable standalone FP indicator.
+## Общая FP-база в API обеих игр
+В G1 и G2A у `zCAICamera` есть `AI_FirstPerson()`, `AI_Normal()`, `CheckKeys()`, виртуальный `DoAI(zCVob*, int&)`, поле `firstPerson`, статический `bCamChanges`, `camVob`, `target`, `curcammode` и `SetMode()`. В `zCAICamera_Movement` есть `GetFirstPersonCamMat()`.
 
-Because typing firstperson itself triggers F, the trace does not establish whether the console command also calls AI_FirstPerson. The new call-level trace is intended to settle this.
+| API | G1 Classic | G2A |
+|---|---:|---:|
+| AI_FirstPerson | `0x0049C900` | `0x004A40E0` |
+| AI_Normal | `0x0049C990` | `0x004A4370` |
+| CheckKeys | `0x0049CD10` | `0x004A45C0` |
+| zCAICamera::DoAI | `0x0049D6A0` | `0x004A4FB0` |
+| GetFirstPersonCamMat | `0x004B13A0` | `0x004BA080` |
+| bCamChanges | `0x008341D0` | `0x00897B94` |
+| firstPerson offset | `0x290` | `0x294` |
+| curcammode offset | `0x268` | `0x26C` |
 
-## SDK-confirmed G2A API
-oCAIHuman: SetCamModeMob 0x00695570; ChangeCamMode 0x00695780; SetCamMode(const zSTRING&, int) 0x00695A60; ChangeCamModeBySituation 0x0069CD60; aiCam offset 0x1200; thirdPersonFallback bitfield exists.
-zCAICamera: curcammode offset 0x26C; oldCamSys offset 0xA8; firstPerson offset 0x294; SetMode 0x004A09C0; Console_EvalFunc 0x004A1AD0; AI_FirstPerson 0x004A40E0; AI_Normal 0x004A4370; CheckKeys 0x004A45C0; static bCamChanges exposed.
+`camVob` и `target` находятся по offset `0x98` и `0x9C` в обеих версиях. Структуры после них расходятся.
 
-## New diagnostic instrumentation
-Plugin_G2A installs temporary Union CInvoke detours for:
-- zCAICamera::Console_EvalFunc: exact command, handled result, output, bCamChanges.
-- zCAICamera::AI_FirstPerson and AI_Normal: calls and resulting camera state.
-- zCAICamera::CheckKeys: state after native camera-key processing.
-- oCAIHuman::ChangeCamModeBySituation: changes in aiCam and thirdPersonFallback, plus camera state after situation-based selection.
-- oCAIHuman::SetCamModeMob: Mobsi camera selection and resulting state.
-- oCAIHuman::ChangeCamMode: requested named camera mode.
-- oCAIHuman::SetCamMode: requested mode and force argument.
+Вывод: в G1 не подтверждён именованный режим `CAMMODFIRSTPERSON`, но сам низкоуровневый FP-путь существует. В G1-референсе активация выполняется через `firstPerson=1` + `AI_FirstPerson()`; деактивация — `firstPerson=0` + `AI_Normal()`. В G2A активный `CAMMODFIRSTPERSON` наблюдался при `firstPerson=0`; это поле не является универсальным индикатором режима. Отсутствие строки CAMMOD в API не доказывает отсутствия динамического режима.
 
-Press ] to start/stop tracing. Log: zFirstPerson_CameraTrace.log beside the DLL. Hook installation results are logged during plugin initialization. Hooks are diagnostic only and are detached at plugin exit.
+## Установлено в G2A
+Команда `firstperson` оставляет `CAMMODFIRSTPERSON` и устанавливает `bCamChanges=0`; клавиша `[` возвращает `bCamChanges=1`. Смены CAMMOD уже исследованы и повторно не трассируются.
 
-## Test
-1. Launch G2A and enter the game; press ] to start trace.
-2. Open character screen, enable Marvin, open console, enter and execute firstperson. Do not press [ yet.
-3. While bCamChanges should be 0, test a dialogue, several Mobsi interactions (including a seat), and a fall/knockdown if practical. This checks whether firstperson alone keeps FP through these states.
-4. Press [ once, then repeat one or two of the same situations. This compares behavior with automatic camera changes re-enabled.
-5. Stop trace with ] and send zFirstPerson_CameraTrace.log.
+## Диагностический код
+`Plugin_G2A.cpp`: хуки только AI_FirstPerson, AI_Normal, CheckKeys и zCAICamera::DoAI. Повторные вызовы агрегируются в памяти; лог содержит счётчики, длительность серий, состояние `firstPerson/bCamChanges` и начальный/конечный transform `camVob`. Файл перезаписывается при запуске игры; ] включает/останавливает трассировку.
 
-Questions to resolve: Does Console_EvalFunc(firstperson) call AI_FirstPerson, or did F call it first? Does the command itself only set bCamChanges=0? Which camera functions run during dialogue/Mobsi/fall? Does Mobsi call SetCamModeMob, ChangeCamMode, or SetCamMode, and what mode is requested? Does thirdPersonFallback change?
+## Следующий ручной тест
+В G2A: начать лог ], кратко нажать/отпустить F, выполнить `firstperson`, походить и повернуть камеру несколько секунд, остановить лог ]. Нужны агрегаты AI_FirstPerson/AI_Normal/DoAI и изменения `firstPerson/bCamChanges/transform`.
 
-## Design direction
-Likely minimal implementation: activate native FP mode and suppress automatic camera-mode changes directly from the plugin, without Marvin mode, console commands, or native hotkeys. Do not implement until the new trace confirms the command's exact effects and the behavior of Mobsi/dialogue/fall transitions.
-
-## Constraints
-- G2A addresses and behavior must not be assumed for G1.
-- Previous logger sampled fields only; new CInvoke hooks log function calls and selected arguments/state transitions.
-- Do not run GitHub Actions/workflows; the user builds and tests manually.
-- Keep all changes for a task in one commit.
-
-
-## Log volume optimization (2026-11-30)
-The initial call-level trace produced excessive repeated CALL lines, especially repeated AI_FirstPerson invocations. These functions can be called continuously, so individual calls are no longer written:
-- AI_FirstPerson
-- AI_Normal
-- CheckKeys
-- ChangeCamModeBySituation
-
-Instead, the plugin counts their invocations in memory and writes one CALL SUMMARY line when tracing stops. State snapshots remain change-only; the function hooks still sample the state after execution, so meaningful transitions are preserved. Console commands and explicit camera-mode requests (SetCamModeMob, ChangeCamMode, SetCamMode) remain individually logged because their arguments are useful to identify the cause of a transition.
+## Рабочие ограничения
+Не запускать Actions и сборки. Один согласованный пакет правок — один коммит; этот файл обновлять в том же коммите.
