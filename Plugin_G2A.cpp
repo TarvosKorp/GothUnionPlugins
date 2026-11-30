@@ -23,7 +23,7 @@ struct CameraTraceState {
     void* cameraVob;
     void* target;
     int firstPerson;
-    int camMode;
+    char camMode[64];
     int camChanges;
     int rotate;
     int translate;
@@ -85,7 +85,11 @@ static CameraTraceState ReadCameraTraceState(
     state.cameraVob = state.camera->camVob;
     state.target = state.camera->target;
     state.firstPerson = state.camera->firstPerson;
-    state.camMode = static_cast<int>(state.camera->curcammode);
+    strncpy_s(
+        state.camMode,
+        sizeof(state.camMode),
+        state.camera->curcammode.ToChar(),
+        _TRUNCATE);
     state.camChanges = Gothic_II_Addon::zCAICamera::bCamChanges;
     state.rotate = state.camera->rotate;
     state.translate = state.camera->translate;
@@ -100,7 +104,7 @@ static bool SameState(
         a.cameraVob == b.cameraVob &&
         a.target == b.target &&
         a.firstPerson == b.firstPerson &&
-        a.camMode == b.camMode &&
+        strcmp(a.camMode, b.camMode) == 0 &&
         a.camChanges == b.camChanges &&
         a.rotate == b.rotate &&
         a.translate == b.translate &&
@@ -129,7 +133,7 @@ static void LogCameraTraceState(const char* reason, bool force = false) {
 
     const TransformSample transform = ReadTransform(state.cameraVob);
     CameraTraceLog(
-        "%s | camera=%p camVob=%p target=%p firstPerson=%d curcammode=%d "
+        "%s | camera=%p camVob=%p target=%p firstPerson=%d curcammode=%s "
         "bCamChanges=%d rotate=%d translate=%d collision=%d "
         "camPos=%.2f,%.2f,%.2f camAt=%.3f,%.3f,%.3f",
         reason,
@@ -159,8 +163,8 @@ static void FlushAggregate(CameraTraceAggregate& aggregate) {
     const ULONGLONG elapsed = GetTickCount64() - aggregate.startedAt;
     CameraTraceLog(
         "AGG %s calls=%llu span=%llums camera=%p camVob=%p target=%p "
-        "before(fp=%d,mode=%d,bCamChanges=%d) "
-        "after(fp=%d,mode=%d,bCamChanges=%d)",
+        "before(fp=%d,mode=%s,bCamChanges=%d) "
+        "after(fp=%d,mode=%s,bCamChanges=%d)",
         aggregate.name,
         aggregate.calls,
         elapsed,
