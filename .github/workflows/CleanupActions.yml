@@ -1,0 +1,79 @@
+
+name: Cleanup Actions History
+
+on:
+  workflow_dispatch:
+    inputs:
+      execute_deletions:
+        description: "Actually delete old runs (false = preview only)"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clean old workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DELETE_OLD_RUNS: ${{ inputs.execute_deletions }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Repository: $REPO"
+          echo "Deletion mode: $DELETE_OLD_RUNS"
+          echo
+
+          workflows=$(gh api --paginate \
+            "repos/$REPO/actions/workflows?per_page=100" \
+            --jq '.workflows[] | [.id, .name] | @tsv')
+
+          while IFS=$'\t' read -r workflow_id workflow_name; do
+            echo "========================================"
+            echo "Workflow: $workflow_name (ID: $workflow_id)"
+
+            runs=$(gh api --paginate \
+              "repos/$REPO/actions/workflows/$workflow_id/runs?per_page=100" \
+              --jq '.workflow_runs[] | [.id, .created_at] | @tsv')
+
+            if [[ -z "$runs" ]]; then
+              echo "No runs found."
+              continue
+            fi
+
+            sorted=$(printf '%s\n' "$runs" | sort -t $'\t' -k2,2r)
+
+            latest_id=$(printf '%s\n' "$sorted" | head -n 1 | cut -f1)
+
+            echo "Keeping latest run: $latest_id"
+
+            old_runs=$(printf '%s\n' "$sorted" | tail -n +2)
+
+            if [[ -z "$old_runs" ]]; then
+              echo "Nothing to delete."
+              continue
+            fi
+
+            while IFS=$'\t' read -r run_id created_at; do
+              [[ -z "$run_id" ]] && continue
+
+              if [[ "$DELETE_OLD_RUNS" == "true" ]]; then
+                echo "Deleting run $run_id ($created_at)"
+                gh api --method DELETE \
+                  "repos/$REPO/actions/runs/$run_id"
+              else
+                echo "[PREVIEW] Would delete run $run_id ($created_at)"
+              fi
+            done <<< "$old_runs"
+
+          done <<< "$workflows"
+
+          echo
+          echo "Cleanup finished."
