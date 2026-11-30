@@ -3,7 +3,7 @@
 // Camera: after the native zCAICamera::DoAI runs, the camera vob is placed at
 // the player position plus a smoothed BIP01 HEAD offset, lifted and pushed
 // forward as in Plugin_G1_other.cpp (plus a neck-compensation term while
-// looking down). Yaw follows BIP01 NECK (low-pass filtered); pitch is driven
+// looking down). Yaw follows the BIP01 root bone (low-pass filtered); pitch is driven
 // by the mouse and clamped. The player's body is kept opaque while the head
 // camera is active.
 // Head: hidden only while this binding is active, re-hidden every frame (the
@@ -86,7 +86,7 @@ static float ComputeNeckFactor() {
 struct HeadState {
     Gothic_I_Classic::zCModel* model = nullptr;
     Gothic_I_Classic::zCModelNodeInst* node = nullptr;
-    Gothic_I_Classic::zCModelNodeInst* neckNode = nullptr;
+    Gothic_I_Classic::zCModelNodeInst* rootNode = nullptr;
     Gothic_I_Classic::zCModelNodeInst* helmetNode = nullptr;
     Gothic_I_Classic::zCModelNodeInst* jawsNode = nullptr;
     Gothic_I_Classic::zCVisual* savedVisual = nullptr;
@@ -202,8 +202,8 @@ static void UpdateHeadVisibility(bool hide, Gothic_I_Classic::oCNpc* npc) {
         if (model) {
             Gothic_I_Classic::zSTRING headName("BIP01 HEAD");
             g_head.node = model->SearchNode(headName);
-            Gothic_I_Classic::zSTRING neckName("BIP01 NECK");
-            g_head.neckNode = model->SearchNode(neckName);
+            Gothic_I_Classic::zSTRING rootName("BIP01");
+            g_head.rootNode = model->SearchNode(rootName);
             Gothic_I_Classic::zSTRING helmetName("ZS_HELMET");
             g_head.helmetNode = model->SearchNode(helmetName);
             Gothic_I_Classic::zSTRING jawsName("ZS_JAWS");
@@ -391,14 +391,12 @@ static void ApplyHeadCamera(
         npc->GetTrafoModelNodeToWorld(g_head.node);
     const Gothic_I_Classic::zVEC3 headPos = headWorld.GetTranslation();
 
-    // Yaw: horizontal direction of BIP01 NECK. The vob's trafo does not follow
-    // animated turns (mob use, beds); the neck is oriented forward relative to
-    // the body and moves less than the head. Falls back to the head node when
-    // the neck is missing.
-    const Gothic_I_Classic::zMAT4 yawWorld = g_head.neckNode
-        ? npc->GetTrafoModelNodeToWorld(g_head.neckNode)
-        : headWorld;
-    forward = yawWorld.GetAtVector();
+    // Yaw: horizontal direction of the BIP01 root bone (not NECK, not PELVIS:
+    // the pelvis tilts in combat poses). Falls back to the body facing when
+    // the bone is missing.
+    forward = g_head.rootNode
+        ? npc->GetTrafoModelNodeToWorld(g_head.rootNode).GetAtVector()
+        : npc->GetAtVectorWorld();
     forward[VY] = 0.0f;
     float forwardLen = std::sqrt(
         forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
