@@ -395,11 +395,11 @@ static void ApplyHeadCamera(
     // the pelvis tilts in combat poses). Falls back to the body facing when
     // the bone is missing.
     if (g_head.rootNode) {
-        // The root bone's facing is rotated 90 degrees clockwise (seen from
-        // above) relative to the body. Rotate it back counterclockwise.
+        // The root bone's facing is rotated 90 degrees relative to the body.
+        // Rotate it back (checked in game: the opposite sign looked backward).
         const Gothic_I_Classic::zVEC3 rootAt =
             npc->GetTrafoModelNodeToWorld(g_head.rootNode).GetAtVector();
-        forward = Gothic_I_Classic::zVEC3(-rootAt[VZ], 0.0f, rootAt[VX]);
+        forward = Gothic_I_Classic::zVEC3(rootAt[VZ], 0.0f, -rootAt[VX]);
     }
     else {
         forward = npc->GetAtVectorWorld();
