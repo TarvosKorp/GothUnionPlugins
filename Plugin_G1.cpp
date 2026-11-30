@@ -1,8 +1,8 @@
 // zFirstPerson — direct first-person mode toggle for Gothic I Classic.
 //
 // Camera: after the native zCAICamera::DoAI runs, the camera vob is placed at
-// the BIP01 HEAD world position. Its yaw is taken from the player's facing
-// (no smoothing), its pitch is kept from the native camera.
+// the BIP01 HEAD world position. Yaw follows the player's facing (no
+// smoothing); pitch is driven by the mouse and clamped.
 // Head: hidden only while this binding is active, restored otherwise.
 #include <cmath>
 #include <cstring>
@@ -20,6 +20,26 @@ using DoAIHookFunction =
 static const size_t kDoAIVtableSlot = 4;
 static CInvoke<DoAIHookFunction>* g_doAIHook = nullptr;
 static bool g_doAIHookTried = false;
+
+// ---------------------------------------------------------------------------
+// Pitch (mouse-driven, values as in Plugin_G1_other.cpp)
+// ---------------------------------------------------------------------------
+static const float kMouseDegreesPerUnit = 0.2f;
+static const float kPitchMinDegrees = -85.0f;
+static const float kPitchMaxDegrees = 85.0f;
+static float g_pitchDegrees = 0.0f;
+
+static void UpdatePitchInput() {
+    float mouseX = 0.0f;
+    float mouseY = 0.0f;
+    float mouseWheel = 0.0f;
+    Gothic_I_Classic::zinput->GetMousePos(mouseX, mouseY, mouseWheel);
+
+    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit;
+    if (next < kPitchMinDegrees) next = kPitchMinDegrees;
+    if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
+    g_pitchDegrees = next;
+}
 
 // ---------------------------------------------------------------------------
 // Head visibility. The saved visual holds one extra reference owned by the
@@ -107,35 +127,53 @@ static void ApplyHeadCamera(
     if (!bind || !g_head.node)
         return;
 
+    UpdatePitchInput();
+
     Gothic_I_Classic::zCVob* camVob = camera->camVob;
+    // Copy: keeps every matrix element the engine set, only the basis and
+    // position below are replaced.
+    Gothic_I_Classic::zMAT4 cameraWorld = camVob->trafoObjToWorld;
 
     // Position: the head node world origin, unsmoothed.
     const Gothic_I_Classic::zMAT4 headWorld =
         npc->GetTrafoModelNodeToWorld(g_head.node);
     const Gothic_I_Classic::zVEC3 headPos = headWorld.GetTranslation();
 
-    // Yaw: rotate the native camera basis around world Y until its horizontal
-    // facing matches the player's. Pitch and roll stay native.
-    const Gothic_I_Classic::zVEC3 nativeAt = camVob->trafoObjToWorld.GetAtVector();
-    const Gothic_I_Classic::zVEC3 playerAt = npc->GetAtVectorWorld();
-    const float nativeYaw = std::atan2(nativeAt[VX], nativeAt[VZ]);
-    const float playerYaw = std::atan2(playerAt[VX], playerAt[VZ]);
-    const float delta = playerYaw - nativeYaw;
-    const float c = std::cos(delta);
-    const float s = std::sin(delta);
+    // Yaw: horizontal facing of the player.
+    Gothic_I_Classic::zVEC3 forward = npc->GetAtVectorWorld();
+    forward[VY] = 0.0f;
+    const float forwardLen = std::sqrt(
+        forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
+    if (forwardLen < 1e-6f)
+        return;
+    forward[VX] /= forwardLen;
+    forward[VZ] /= forwardLen;
 
-    auto rotateY = [c, s](const Gothic_I_Classic::zVEC3& v) {
-        return Gothic_I_Classic::zVEC3(
-            v[VX] * c + v[VZ] * s,
-            v[VY],
-            -v[VX] * s + v[VZ] * c);
-    };
+    // Right: horizontal and perpendicular to forward. Pick the sign that
+    // matches the engine's current right vector.
+    Gothic_I_Classic::zVEC3 right(forward[VZ], 0.0f, -forward[VX]);
+    const Gothic_I_Classic::zVEC3 engineRight = camVob->trafoObjToWorld.GetRightVector();
+    if (right[VX] * engineRight[VX] + right[VZ] * engineRight[VZ] < 0.0f) {
+        right[VX] = -right[VX];
+        right[VZ] = -right[VZ];
+    }
 
-    const Gothic_I_Classic::zMAT4& native = camVob->trafoObjToWorld;
-    Gothic_I_Classic::zMAT4 cameraWorld;
-    cameraWorld.SetRightVector(rotateY(native.GetRightVector()));
-    cameraWorld.SetUpVector(rotateY(native.GetUpVector()));
-    cameraWorld.SetAtVector(rotateY(native.GetAtVector()));
+    // Pitch: rotate forward/up around the right axis. Positive pitch looks down.
+    const float radians = g_pitchDegrees * 3.14159265358979f / 180.0f;
+    const float cs = std::cos(radians);
+    const float sn = std::sin(radians);
+    Gothic_I_Classic::zVEC3 at(
+        forward[VX] * cs,
+        -sn,
+        forward[VZ] * cs);
+    Gothic_I_Classic::zVEC3 up(
+        forward[VX] * sn,
+        cs,
+        forward[VZ] * sn);
+
+    cameraWorld.SetRightVector(right);
+    cameraWorld.SetUpVector(up);
+    cameraWorld.SetAtVector(at);
     cameraWorld.SetTranslation(headPos);
     camVob->SetTrafoObjToWorld(cameraWorld);
 }
@@ -186,6 +224,7 @@ static void SetNativeFirstPerson(bool enabled) {
     camera->SetMode(mode, camera->targetVobList);
     Gothic_I_Classic::zCAICamera::bCamChanges = enabled ? 0 : 1;
 
+    g_pitchDegrees = 0.0f;
     g_nativeFirstPersonActive = enabled;
 }
 
