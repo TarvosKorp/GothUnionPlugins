@@ -1,36 +1,39 @@
 # zFirstPerson — актуальная техническая сводка
 
 ## Цель
-Проверить штатное переключение FirstPerson по Home в Gothic I Classic и Gothic II Addon. Тело/голова пока не затрагиваются.
+Исследовать штатное FirstPerson-переключение в Gothic I Classic и Gothic II Addon. Тело и голова пока не изменяются.
 
-## API
-| API | G1 Classic | G2A |
-|---|---:|---:|
-| AI_FirstPerson | `0x0049C900` | `0x004A40E0` |
-| AI_Normal | `0x0049C990` | `0x004A4370` |
-| CheckKeys | `0x0049CD10` | `0x004A45C0` |
-| zCAICamera::DoAI | `0x0049D6A0` | `0x004A4FB0` |
-| bCamChanges | `0x008341D0` | `0x00897B94` |
-| firstPerson offset | `0x290` | `0x294` |
-| curcammode offset | `0x268` | `0x26C` |
+## API камеры G2A
+| API | Адрес |
+|---|---:|
+| SetMode | `0x004A09C0` |
+| GetMode | `0x004A0D40` |
+| AI_LookingCam | `0x004A3690` |
+| AI_FirstPerson | `0x004A40E0` |
+| AI_Normal | `0x004A4370` |
+| CheckKeys | `0x004A45C0` |
+| zCAICamera::DoAI | `0x004A4FB0` |
+| bCamChanges | `0x00897B94` |
 
-У обеих игр есть `AI_FirstPerson()`, `AI_Normal()`, `AI_LookingCam()`, `SetMode()`, `GetMode()`, `GetPreviousMode()`, `DoAI()`, `current` и `bCamChanges`. В G2A `veloTrans` и `veloRot` — поля камеры по offset `0x74` и `0x78`.
+G2A `zCAICamera` содержит `targetVobList`, `camVob`, `curcammode`, `firstPerson`, `veloTrans` и `veloRot`. `SetMode(zSTRING&, zCArray<zCVob*>)` доступен в SDK. `KEY_HOME=0xC7`, `KEY_BACKSLASH=0x2B`.
 
-## Текущая реализация
-- G1: прежний минимальный переключатель оставлен без изменений. Home вызывает `AI_FirstPerson()` / `AI_Normal()`, поле `firstPerson` переключается.
-- G2A: Home вызывает `AI_FirstPerson()` / `AI_Normal()`; поле `firstPerson` не меняется, так как в игровых логах оно оставалось 0 при активном `CAMMODFIRSTPERSON`.
-- При включении G2A теперь временно оставляется `bCamChanges=1`, чтобы движок успел обработать переход. Runtime-поля `veloTrans` и `veloRot` устанавливаются в 10000. На следующем кадре `bCamChanges` блокируется в 0.
-- При выключении G2A вызывается `AI_Normal()`, затем `bCamChanges=1`.
+## Текущие тестовые способы
+- Home: прямой вызов `SetMode("CAMMODFIRSTPERSON", camera->targetVobList)`, без вызова `AI_FirstPerson()`; после вызова `bCamChanges=0`.
+- Backslash: обычный `AI_FirstPerson()`, без изменения скоростей; `bCamChanges=1` сохраняется 2000 мс, затем устанавливается в 0.
+- Обе клавиши переключают общее состояние. Повторное нажатие любой из них вызывает `AI_Normal()` и устанавливает `bCamChanges=1`.
+- Внутреннее состояние плагина пока не синхронизируется с самостоятельными переключениями движка.
 
-## Анализ перехода G2A
-В логах `CAMMODFIRSTPERSON` устанавливается уже при вызове `AI_FirstPerson()`; затем `zCAICamera::DoAI()` продолжает обновлять transform `camVob`. Следовательно, отдельный третий метод `AI_...` пока не подтверждён: видимая фаза перехода выполняется покадрово в `DoAI()`. `firstPerson` не является надёжным индикатором режима G2A.
+## Наблюдения предыдущих логов
+- `AI_FirstPerson()` приводит к `curcammode=CAMMODFIRSTPERSON`, но в G2A поле `firstPerson` остаётся 0.
+- При активном `CAMMODFIRSTPERSON` `DoAI()` продолжает обновлять transform `camVob`.
+- В Caminst G2A для `CAMMODFIRSTPERSON`: `bestrange=2`, `minrange=maxrange=2`, `velorot=10000`, `velotrans=35`.
+- Прямой вызов `SetMode()` выбран как экспериментальный обход обёртки `AI_FirstPerson()`; считать его мгновенным финальным состоянием можно только после игрового теста.
 
-В `Temp/CaminstG2A.d` у `CAMMODFIRSTPERSON` заданы `velorot=10000` и `velotrans=35`. Последнее значение объясняет медленное перемещение камеры; новая тестовая реализация временно повышает runtime-скорости, не меняя Caminst. Файл Caminst находится в `main`; рабочий плагин — в `zFirstPerson`.
+## Тест
+1. Home: проверить прямое переключение без промежуточного движения.
+2. Повторный Home: возврат в обычную камеру.
+3. Backslash: проверить обычный переход и поведение после задержки 2 секунды.
+4. Повторный Backslash: возврат в обычную камеру.
+5. Сравнить поведение при прыжках, кувырках и смене боевого режима.
 
-## Ручной тест
-1. G2A: Home — камера должна мгновенно перейти в FP.
-2. Home повторно — возврат в обычную камеру.
-3. Проверить, что после включения автоматические смены режимов блокируются.
-4. Проверить, что движение и вращение в FP не ломаются.
-
-Сборки и GitHub Actions не запускались. Не запускать их без отдельной просьбы. Один пакет правок — один коммит.
+Один согласованный пакет правок — один коммит.
