@@ -463,6 +463,8 @@ void Game_Loop() {
     if (Gothic_II_Addon::zinput->KeyToggled(KEY_RBRACKET)) {
         g_cameraTraceEnabled = !g_cameraTraceEnabled;
         if (g_cameraTraceEnabled) {
+            // Start every capture with a clean file; never carry old trace data forward.
+            InitializeCameraTracePath();
             ResetCameraTrace();
             CameraTraceLog("=== TRACE STARTED ===");
             LogCameraTraceState("INITIAL STATE", true);
