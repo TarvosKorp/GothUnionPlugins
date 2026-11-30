@@ -394,9 +394,16 @@ static void ApplyHeadCamera(
     // Yaw: horizontal direction of the BIP01 root bone (not NECK, not PELVIS:
     // the pelvis tilts in combat poses). Falls back to the body facing when
     // the bone is missing.
-    forward = g_head.rootNode
-        ? npc->GetTrafoModelNodeToWorld(g_head.rootNode).GetAtVector()
-        : npc->GetAtVectorWorld();
+    if (g_head.rootNode) {
+        // The root bone's facing is rotated 90 degrees clockwise (seen from
+        // above) relative to the body. Rotate it back counterclockwise.
+        const Gothic_I_Classic::zVEC3 rootAt =
+            npc->GetTrafoModelNodeToWorld(g_head.rootNode).GetAtVector();
+        forward = Gothic_I_Classic::zVEC3(-rootAt[VZ], 0.0f, rootAt[VX]);
+    }
+    else {
+        forward = npc->GetAtVectorWorld();
+    }
     forward[VY] = 0.0f;
     float forwardLen = std::sqrt(
         forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
