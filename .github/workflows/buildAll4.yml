@@ -44,10 +44,6 @@ jobs:
         run: |
           Copy-Item -Force 'Plugin.d' 'Bin/zFirstPerson.d'
 
-      - name: Include G1FirstPerson configuration
-        shell: pwsh
-        run: |
-          Copy-Item -Force 'G1FirstPerson.ini' 'Bin/G1FirstPerson.ini'
 
       - name: Upload DLLs (one archive)
         uses: actions/upload-artifact@v4
@@ -56,5 +52,4 @@ jobs:
           path: |
             Bin/*.dll
             Bin/zFirstPerson.d
-            Bin/G1FirstPerson.ini
           if-no-files-found: error

@@ -1,0 +1,84 @@
+# Camera first-person research notes (G2A)
+
+Branch: zFirstPerson
+Target: understand native Gothic II Addon camera controls before implementing an independent, cross-engine plugin.
+Reference implementation: G1FirstPerson (kept in Plugin_G1.cpp as a historical reference; not the basis for the new design).
+
+## Confirmed G2A engine entry points (from this branch's Union SDK declarations)
+
+### oCAIHuman — player camera policy / input side
+- Pressed(int): 0x00695540
+- Toggled(int): 0x00695560
+- SetCamModeMob(oCMobInter*): 0x00695570
+- ChangeCamMode(const zSTRING&): 0x00695780
+- InitCamModes(int): 0x00695790
+- SetCamMode(const zSTRING&, int): 0x00695A60
+- MoveCamera(): 0x0069B780
+- CamMessages(): 0x0069B790
+- ChangeCamModeBySituation(): 0x0069CD60
+- Player AI object stores aiCam (zCAICamera*) at offset 0x1200.
+- The class also exposes Cam_Normal, Cam_Run, Cam_Fight.
+
+Interpretation: oCAIHuman is the high-level policy layer. It receives player input, changes named camera modes, handles Mobsi camera mode changes, and recalculates the camera according to current gameplay situation. Hooks here can potentially stop automatic camera mode replacement, but must be tested carefully because SetCamMode is also used for legitimate state transitions.
+
+### zCAICamera — camera mode implementation / console side
+- firstPerson state field: offset 0x294 (G2A class layout).
+- SetMode(zSTRING&, zCArray<zCVob*>): 0x004A09C0
+- GetMode(): 0x004A0D40
+- IsModeActive(zSTRING&): 0x004A0D90
+- IsModeAvailable(const zSTRING&): 0x004A0E10
+- Console_EvalFunc(const zSTRING&, zSTRING&): 0x004A1AD0
+- AI_FirstPerson(): 0x004A40E0
+- AI_Normal(): 0x004A4370
+- CheckKeys(): 0x004A45C0
+- SetRotateEnabled(int): 0x004A54E0
+
+Interpretation: zCAICamera owns the actual camera mode state and exposes explicit first-person/normal routines. Console_EvalFunc is the primary candidate for the Marvin command implementation; CheckKeys is the primary candidate for camera-local keyboard shortcuts, including the '[' behavior. These command/key assignments are not yet proven from disassembly.
+
+## User-observed native behavior to preserve / improve
+- F toggles the built-in first-person view but hides the player body; it affects the normal gameplay camera and UI/menu states.
+- Marvin command `firstperson` enables first person while weapon is drawn and prevents F from toggling it off.
+- Marvin key `[` blocks switching to other camera modes.
+- Together, `firstperson` + `[` suppress most native camera changes, but Mobsi interactions still expose a camera orientation issue.
+- G1 does not expose the same native firstPerson mode; its F behavior is a temporary hide-body/eye-camera effect, not a persistent mode.
+
+## Working model (hypotheses; verify by tracing runtime calls)
+1. F input is likely handled in oCAIHuman::Pressed/Toggled and/or zCAICamera::CheckKeys; establish exact call path before patching.
+2. The console command likely reaches zCAICamera::Console_EvalFunc, which can activate AI_FirstPerson and set/retain the firstPerson state.
+3. '[' likely changes a camera-control/lock state in CheckKeys or the AI camera input path. Determine the exact field and all writers before implementing an equivalent lock.
+4. Automatic camera replacement is likely initiated by oCAIHuman::ChangeCamModeBySituation and routed through ChangeCamMode/SetCamMode; Mobsi uses SetCamModeMob as a separate path.
+5. The robust plugin should own a persistent desired-camera state and intercept/normalize camera mode transitions, rather than simulate keyboard presses or depend on the Marvin command. The first-person camera must also follow player orientation during Mobsi interactions.
+
+## Important limits of current evidence
+The addresses and member offsets above come from Union SDK class declarations for G2A, not decompiled function bodies. The exact semantics of F, '[', and the console command still require disassembly or runtime tracing. Do not treat the hypotheses as confirmed implementation details.
+
+## Next reverse-engineering targets
+- Disassemble / trace oCAIHuman::Pressed, Toggled, SetCamMode, ChangeCamMode, SetCamModeMob, ChangeCamModeBySituation.
+- Disassemble / trace zCAICamera::Console_EvalFunc, AI_FirstPerson, AI_Normal, CheckKeys, SetMode.
+- Find all writes to zCAICamera::firstPerson and all call sites of SetCamMode.
+- Compare G2A with G2 and then G1 camera/AI classes to identify the shared engine layer suitable for a universal implementation.
+
+
+## Retained upstream MIT notice
+The separate LICENSE and NOTICE files were removed from the repository as requested. The upstream MIT notice is retained here because the adapted source remains in Plugin_G1.cpp and the MIT license requires its copyright and permission notice to accompany substantial copies.
+
+Copyright 2023 Piotr Macha
+Copyright (c) 2026 Gustavo Moreira
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
