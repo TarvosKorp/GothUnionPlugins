@@ -1,8 +1,9 @@
 // zFirstPerson — direct first-person mode toggle for Gothic I Classic.
 //
 // Camera: after the native zCAICamera::DoAI runs, the camera vob is placed at
-// the BIP01 HEAD world position. Yaw follows the player's facing (no
-// smoothing); pitch is driven by the mouse and clamped.
+// the BIP01 HEAD world position. Yaw follows BIP01 NECK (low-pass filtered);
+// pitch is driven by the mouse and clamped. The player's body is kept opaque
+// while the head camera is active.
 // Head: hidden only while this binding is active, restored otherwise.
 #include <cmath>
 #include <cstring>
@@ -29,9 +30,13 @@ static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
 
-// Eye point relative to BIP01 HEAD (the neck pivot): up and slightly back.
-static const float kEyeHeight = 11.0f;
-static const float kEyeBack = 3.0f;
+// Eye point relative to BIP01 HEAD (the neck pivot): up and forward, placed on
+// the outer edge of the neck as in Plugin_G1_other.cpp (which uses 9 / 2).
+static const float kEyeHeight = 12.0f;
+static const float kEyeForward = 4.0f;
+
+// Per-frame blend factor for the horizontal yaw direction.
+static const float kYawSmoothing = 0.15f;
 
 static void UpdatePitchInput() {
     float mouseX = 0.0f;
@@ -52,6 +57,7 @@ static void UpdatePitchInput() {
 struct HeadState {
     Gothic_I_Classic::zCModel* model = nullptr;
     Gothic_I_Classic::zCModelNodeInst* node = nullptr;
+    Gothic_I_Classic::zCModelNodeInst* neckNode = nullptr;
     Gothic_I_Classic::zCVisual* savedVisual = nullptr;
 };
 static HeadState g_head;
@@ -66,6 +72,7 @@ static void ResetHeadState() {
     ReleaseSavedHeadVisual();
     g_head.model = nullptr;
     g_head.node = nullptr;
+    g_head.neckNode = nullptr;
 }
 
 // Hides or restores the BIP01 HEAD visual and refreshes g_head.node.
@@ -79,6 +86,8 @@ static void UpdateHeadVisibility(bool hide, Gothic_I_Classic::oCNpc* npc) {
         if (model) {
             Gothic_I_Classic::zSTRING headName("BIP01 HEAD");
             g_head.node = model->SearchNode(headName);
+            Gothic_I_Classic::zSTRING neckName("BIP01 NECK");
+            g_head.neckNode = model->SearchNode(neckName);
         }
     }
     if (!g_head.model || !g_head.node)
@@ -120,6 +129,42 @@ static bool CanBindHeadCamera(
     return true;
 }
 
+// Body alpha: the engine fades the player's body when the camera is inside it.
+// Forced opaque while the head camera is active; the original values are
+// restored when it is released.
+struct BodyAlphaState {
+    Gothic_I_Classic::oCNpc* npc = nullptr;
+    bool alphaEnabled = false;
+    float alpha = 1.0f;
+};
+static BodyAlphaState g_bodyAlpha;
+
+static void UpdateBodyAlpha(bool bind, Gothic_I_Classic::oCNpc* npc) {
+    if (bind && npc) {
+        if (g_bodyAlpha.npc != npc) {
+            g_bodyAlpha.npc = npc;
+            g_bodyAlpha.alphaEnabled = npc->visualAlphaEnabled != 0;
+            g_bodyAlpha.alpha = npc->visualAlpha;
+        }
+        npc->visualAlphaEnabled = 0;
+        npc->visualAlpha = 1.0f;
+        return;
+    }
+    if (g_bodyAlpha.npc) {
+        // Restore only if it is still the same controlled player object.
+        if (g_bodyAlpha.npc == npc) {
+            npc->visualAlphaEnabled = g_bodyAlpha.alphaEnabled ? 1 : 0;
+            npc->visualAlpha = g_bodyAlpha.alpha;
+        }
+        g_bodyAlpha.npc = nullptr;
+    }
+}
+
+// Low-pass state of the horizontal yaw direction.
+static bool g_yawValid = false;
+static float g_yawX = 0.0f;
+static float g_yawZ = 0.0f;
+
 static void ApplyHeadCamera(
     Gothic_I_Classic::zCAICamera* camera,
     Gothic_I_Classic::zCVob* hostVob)
@@ -128,8 +173,11 @@ static void ApplyHeadCamera(
     const bool bind = CanBindHeadCamera(camera, hostVob);
 
     UpdateHeadVisibility(bind, npc);
-    if (!bind || !g_head.node)
+    UpdateBodyAlpha(bind, npc);
+    if (!bind || !g_head.node) {
+        g_yawValid = false;
         return;
+    }
 
     UpdatePitchInput();
 
@@ -143,9 +191,14 @@ static void ApplyHeadCamera(
         npc->GetTrafoModelNodeToWorld(g_head.node);
     const Gothic_I_Classic::zVEC3 headPos = headWorld.GetTranslation();
 
-    // Yaw: horizontal direction the head points. The vob's trafo does not
-    // follow animated turns (mob use, beds), the head node does.
-    Gothic_I_Classic::zVEC3 forward = headWorld.GetAtVector();
+    // Yaw: horizontal direction of BIP01 NECK. The vob's trafo does not follow
+    // animated turns (mob use, beds); the neck is oriented forward relative to
+    // the body and moves less than the head. Falls back to the head node when
+    // the neck is missing.
+    const Gothic_I_Classic::zMAT4 yawWorld = g_head.neckNode
+        ? npc->GetTrafoModelNodeToWorld(g_head.neckNode)
+        : headWorld;
+    Gothic_I_Classic::zVEC3 forward = yawWorld.GetAtVector();
     forward[VY] = 0.0f;
     float forwardLen = std::sqrt(
         forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
@@ -160,6 +213,23 @@ static void ApplyHeadCamera(
     }
     forward[VX] /= forwardLen;
     forward[VZ] /= forwardLen;
+
+    // Low-pass filter on the horizontal direction to damp animation jitter.
+    if (!g_yawValid) {
+        g_yawX = forward[VX];
+        g_yawZ = forward[VZ];
+        g_yawValid = true;
+    } else {
+        g_yawX += (forward[VX] - g_yawX) * kYawSmoothing;
+        g_yawZ += (forward[VZ] - g_yawZ) * kYawSmoothing;
+    }
+    const float smoothedLen = std::sqrt(g_yawX * g_yawX + g_yawZ * g_yawZ);
+    if (smoothedLen < 1e-6f) {
+        g_yawValid = false;
+        return;
+    }
+    forward = Gothic_I_Classic::zVEC3(
+        g_yawX / smoothedLen, 0.0f, g_yawZ / smoothedLen);
 
     // Right: horizontal and perpendicular to forward. Pick the sign that
     // matches the engine's current right vector.
@@ -187,9 +257,9 @@ static void ApplyHeadCamera(
     cameraWorld.SetUpVector(up);
     cameraWorld.SetAtVector(at);
     Gothic_I_Classic::zVEC3 eyePos = headPos;
-    eyePos[VX] -= forward[VX] * kEyeBack;
+    eyePos[VX] += forward[VX] * kEyeForward;
     eyePos[VY] += kEyeHeight;
-    eyePos[VZ] -= forward[VZ] * kEyeBack;
+    eyePos[VZ] += forward[VZ] * kEyeForward;
     cameraWorld.SetTranslation(eyePos);
     camVob->SetTrafoObjToWorld(cameraWorld);
 }
