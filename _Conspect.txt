@@ -1,41 +1,42 @@
 # G2A camera reverse-engineering notes
 
-## What the SDK confirms
-- `oCAIHuman` is the high-level camera policy/input layer:
-  - `Pressed` 0x00695540; `Toggled` 0x00695560
-  - `SetCamModeMob` 0x00695570
-  - `ChangeCamMode` 0x00695780; `SetCamMode` 0x00695A60
-  - `MoveCamera` 0x0069B780; `ChangeCamModeBySituation` 0x0069CD60
-  - Player's `aiCam` pointer is at offset 0x1200.
-- `zCAICamera` is the actual camera state/implementation:
-  - `curcammode` at 0x26C; `oldCamSys` at 0xA8; `firstPerson` at 0x294.
-  - `SetMode` 0x004A09C0; `GetMode` 0x004A0D40.
-  - `Console_EvalFunc` 0x004A1AD0.
-  - `AI_FirstPerson` 0x004A40E0; `AI_Normal` 0x004A4370.
-  - `CheckKeys` 0x004A45C0; `SetRotateEnabled` 0x004A54E0.
-  - static `bCamChanges` is exposed by the API.
-- G2A input API exposes `zinput->KeyToggled(int)`; scan codes: F=0x21, [=0x1A, ]=0x1B.
+## Runtime discovery (2026-11-30)
+Observed sequence: initial mode CAMMODNORMAL / bCamChanges=1; after the F side effect while typing firstperson, mode CAMMODFIRSTPERSON / bCamChanges=1; after executing firstperson, mode remains CAMMODFIRSTPERSON / bCamChanges=0; after pressing [, mode remains CAMMODFIRSTPERSON / bCamChanges=1.
 
-## What is not available in the SDK
-The SDK headers contain class layouts, field offsets, function addresses and signatures, but not the machine-code bodies of the Marvin command, F handling, or '[' handler. The open Union/zUtilities API declarations found so far do not disclose their internal logic. OpenGothic is a separate reimplementation, not authoritative evidence for the original Gothic II executable. Exact behavior therefore needs runtime observation or disassembly of the G2A executable.
+Strong working interpretation: firstperson establishes a persistent FP state by disabling automatic camera-mode changes. [ restores automatic changes; it does not immediately change curcammode. The previous assumption that [ directly switches to third person was incorrect. The firstPerson field remained 0 even while curcammode was CAMMODFIRSTPERSON, so it is not a reliable standalone FP indicator.
 
-## Diagnostic build in Plugin_G2A.cpp
-- Press `]` to start/stop trace logging.
-- Log file: `zFirstPerson_CameraTrace.log`, beside the plugin DLL.
-- While tracing, the plugin samples the current `zCAICamera` once per game loop and logs only changes:
-  - camera pointer, `curcammode`, `oldCamSys`, `firstPerson`
-  - `sysChanged`, `bCamChanges`, `rotate`, `translate`, `collision`
-  - `playerIsMovable`, `followIdealPos`, `inCutsceneMode`, camera/target Vob pointers.
-- F and [ key presses are timestamped in the same log.
-- This is state-transition logging, not a call-stack/function-entry trace: it shows what the engine state changes to and when, but not the exact internal function that caused each change.
+Because typing firstperson itself triggers F, the trace does not establish whether the console command also calls AI_FirstPerson. The new call-level trace is intended to settle this.
 
-## Test sequence
-1. Enter the game and press `]` once to start.
-2. Press F once.
-3. Open character screen, enter Marvin, close it; execute `firstperson` in the console.
-4. Press [ once.
-5. Press `]` to stop.
-6. Send `zFirstPerson_CameraTrace.log`.
+## SDK-confirmed G2A API
+oCAIHuman: SetCamModeMob 0x00695570; ChangeCamMode 0x00695780; SetCamMode(const zSTRING&, int) 0x00695A60; ChangeCamModeBySituation 0x0069CD60; aiCam offset 0x1200; thirdPersonFallback bitfield exists.
+zCAICamera: curcammode offset 0x26C; oldCamSys offset 0xA8; firstPerson offset 0x294; SetMode 0x004A09C0; Console_EvalFunc 0x004A1AD0; AI_FirstPerson 0x004A40E0; AI_Normal 0x004A4370; CheckKeys 0x004A45C0; static bCamChanges exposed.
 
-## Design implication
-The eventual plugin should not depend on Marvin commands or native hotkeys. It should own the desired first-person state and control camera-mode transitions independently. The Mobsi camera orientation problem must be treated separately from merely preventing a return to third person.
+## New diagnostic instrumentation
+Plugin_G2A installs temporary Union CInvoke detours for:
+- zCAICamera::Console_EvalFunc: exact command, handled result, output, bCamChanges.
+- zCAICamera::AI_FirstPerson and AI_Normal: calls and resulting camera state.
+- zCAICamera::CheckKeys: state after native camera-key processing.
+- oCAIHuman::ChangeCamModeBySituation: changes in aiCam and thirdPersonFallback, plus camera state after situation-based selection.
+- oCAIHuman::SetCamModeMob: Mobsi camera selection and resulting state.
+- oCAIHuman::ChangeCamMode: requested named camera mode.
+- oCAIHuman::SetCamMode: requested mode and force argument.
+
+Press ] to start/stop tracing. Log: zFirstPerson_CameraTrace.log beside the DLL. Hook installation results are logged during plugin initialization. Hooks are diagnostic only and are detached at plugin exit.
+
+## Test
+1. Launch G2A and enter the game; press ] to start trace.
+2. Open character screen, enable Marvin, open console, enter and execute firstperson. Do not press [ yet.
+3. While bCamChanges should be 0, test a dialogue, several Mobsi interactions (including a seat), and a fall/knockdown if practical. This checks whether firstperson alone keeps FP through these states.
+4. Press [ once, then repeat one or two of the same situations. This compares behavior with automatic camera changes re-enabled.
+5. Stop trace with ] and send zFirstPerson_CameraTrace.log.
+
+Questions to resolve: Does Console_EvalFunc(firstperson) call AI_FirstPerson, or did F call it first? Does the command itself only set bCamChanges=0? Which camera functions run during dialogue/Mobsi/fall? Does Mobsi call SetCamModeMob, ChangeCamMode, or SetCamMode, and what mode is requested? Does thirdPersonFallback change?
+
+## Design direction
+Likely minimal implementation: activate native FP mode and suppress automatic camera-mode changes directly from the plugin, without Marvin mode, console commands, or native hotkeys. Do not implement until the new trace confirms the command's exact effects and the behavior of Mobsi/dialogue/fall transitions.
+
+## Constraints
+- G2A addresses and behavior must not be assumed for G1.
+- Previous logger sampled fields only; new CInvoke hooks log function calls and selected arguments/state transitions.
+- Do not run GitHub Actions/workflows; the user builds and tests manually.
+- Keep all changes for a task in one commit.

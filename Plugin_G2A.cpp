@@ -177,6 +177,117 @@ static void LogCameraTraceSnapshot(const char* reason) {
     g_cameraTraceSnapshotValid = true;
 }
 
+
+using CameraConsoleHook = int(__fastcall*)(Gothic_II_Addon::zCAICamera*, void*, const Gothic_II_Addon::zSTRING&, Gothic_II_Addon::zSTRING&);
+using CameraVoidHook = void(__fastcall*)(Gothic_II_Addon::zCAICamera*, void*);
+using HumanVoidHook = void(__fastcall*)(Gothic_II_Addon::oCAIHuman*, void*);
+using HumanMobHook = void(__fastcall*)(Gothic_II_Addon::oCAIHuman*, void*, Gothic_II_Addon::oCMobInter*);
+using HumanChangeCamModeHook = void(__fastcall*)(Gothic_II_Addon::oCAIHuman*, void*, const Gothic_II_Addon::zSTRING&);
+using HumanSetCamModeHook = void(__fastcall*)(Gothic_II_Addon::oCAIHuman*, void*, const Gothic_II_Addon::zSTRING&, int);
+
+static CInvoke<CameraConsoleHook>* g_hookConsoleEval = nullptr;
+static CInvoke<CameraVoidHook>* g_hookAIFirstPerson = nullptr;
+static CInvoke<CameraVoidHook>* g_hookAINormal = nullptr;
+static CInvoke<CameraVoidHook>* g_hookCheckKeys = nullptr;
+static CInvoke<HumanVoidHook>* g_hookChangeCamBySituation = nullptr;
+static CInvoke<HumanMobHook>* g_hookSetCamModeMob = nullptr;
+static CInvoke<HumanChangeCamModeHook>* g_hookChangeCamMode = nullptr;
+static CInvoke<HumanSetCamModeHook>* g_hookHumanSetCamMode = nullptr;
+
+static void* ResolveG2AAddress(uintptr_t address) {
+    unsigned char* module = reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr));
+    if (!module || address < 0x00400000u) return nullptr;
+    return module + (address - 0x00400000u);
+}
+template <typename T>
+static bool InstallTraceHook(CInvoke<T>*& hook, uintptr_t address, T detour, const char* name) {
+    if (hook) return true;
+    void* entry = ResolveG2AAddress(address);
+    if (!entry) { CameraTraceLog("HOOK INSTALL FAILED: %s address resolution failed", name); return false; }
+    hook = new CInvoke<T>(entry, detour, IVK_NORMAL);
+    if (!CCallBack::IsHooked(const_cast<THookInfo&>(hook->GetHookInfo()))) {
+        delete hook; hook = nullptr;
+        CameraTraceLog("HOOK INSTALL FAILED: %s CInvoke attach failed at %p", name, entry);
+        return false;
+    }
+    CameraTraceLog("HOOK INSTALLED: %s at %p", name, entry);
+    return true;
+}
+static void LogHumanCameraState(const char* event, Gothic_II_Addon::oCAIHuman* human) {
+    static Gothic_II_Addon::oCAIHuman* lastHuman = nullptr;
+    static Gothic_II_Addon::zCAICamera* lastCamera = nullptr;
+    static int lastFallback = -1;
+    if (!g_cameraTraceEnabled || !human) return;
+    const int fallback = human->thirdPersonFallback;
+    if (human != lastHuman || human->aiCam != lastCamera || fallback != lastFallback) {
+        CameraTraceLog("%s | human=%p aiCam=%p thirdPersonFallback=%d", event, human, human->aiCam, fallback);
+        lastHuman = human; lastCamera = human->aiCam; lastFallback = fallback;
+    }
+}
+static int __fastcall Hooked_ConsoleEval(Gothic_II_Addon::zCAICamera* self, void* edx, const Gothic_II_Addon::zSTRING& command, Gothic_II_Addon::zSTRING& result) {
+    if (g_cameraTraceEnabled) CameraTraceLog("CALL Console_EvalFunc command='%s' camera=%p", command.ToChar(), self);
+    const int handled = static_cast<CameraConsoleHook>(*g_hookConsoleEval)(self, edx, command, result);
+    if (g_cameraTraceEnabled) {
+        CameraTraceLog("RETURN Console_EvalFunc handled=%d result='%s' bCamChanges=%d", handled, result.ToChar(), Gothic_II_Addon::zCAICamera::bCamChanges);
+        LogCameraTraceSnapshot("AFTER Console_EvalFunc");
+    }
+    return handled;
+}
+static void __fastcall Hooked_AIFirstPerson(Gothic_II_Addon::zCAICamera* self, void* edx) {
+    if (g_cameraTraceEnabled) CameraTraceLog("CALL AI_FirstPerson camera=%p", self);
+    static_cast<CameraVoidHook>(*g_hookAIFirstPerson)(self, edx);
+    if (g_cameraTraceEnabled) LogCameraTraceSnapshot("AFTER AI_FirstPerson");
+}
+static void __fastcall Hooked_AINormal(Gothic_II_Addon::zCAICamera* self, void* edx) {
+    if (g_cameraTraceEnabled) CameraTraceLog("CALL AI_Normal camera=%p", self);
+    static_cast<CameraVoidHook>(*g_hookAINormal)(self, edx);
+    if (g_cameraTraceEnabled) LogCameraTraceSnapshot("AFTER AI_Normal");
+}
+static void __fastcall Hooked_CheckKeys(Gothic_II_Addon::zCAICamera* self, void* edx) {
+    static_cast<CameraVoidHook>(*g_hookCheckKeys)(self, edx);
+    if (g_cameraTraceEnabled) LogCameraTraceSnapshot("AFTER CheckKeys");
+}
+static void __fastcall Hooked_ChangeCamBySituation(Gothic_II_Addon::oCAIHuman* self, void* edx) {
+    if (g_cameraTraceEnabled) LogHumanCameraState("HUMAN STATE before ChangeCamModeBySituation", self);
+    static_cast<HumanVoidHook>(*g_hookChangeCamBySituation)(self, edx);
+    if (g_cameraTraceEnabled) { LogHumanCameraState("HUMAN STATE after ChangeCamModeBySituation", self); LogCameraTraceSnapshot("AFTER ChangeCamModeBySituation"); }
+}
+static void __fastcall Hooked_SetCamModeMob(Gothic_II_Addon::oCAIHuman* self, void* edx, Gothic_II_Addon::oCMobInter* mob) {
+    if (g_cameraTraceEnabled) CameraTraceLog("CALL SetCamModeMob human=%p mob=%p", self, mob);
+    static_cast<HumanMobHook>(*g_hookSetCamModeMob)(self, edx, mob);
+    if (g_cameraTraceEnabled) { LogHumanCameraState("AFTER SetCamModeMob", self); LogCameraTraceSnapshot("AFTER SetCamModeMob"); }
+}
+static void __fastcall Hooked_HumanChangeCamMode(Gothic_II_Addon::oCAIHuman* self, void* edx, const Gothic_II_Addon::zSTRING& mode) {
+    if (g_cameraTraceEnabled) CameraTraceLog("CALL oCAIHuman::ChangeCamMode mode='%s' human=%p", mode.ToChar(), self);
+    static_cast<HumanChangeCamModeHook>(*g_hookChangeCamMode)(self, edx, mode);
+    if (g_cameraTraceEnabled) { LogHumanCameraState("AFTER oCAIHuman::ChangeCamMode", self); LogCameraTraceSnapshot("AFTER oCAIHuman::ChangeCamMode"); }
+}
+static void __fastcall Hooked_HumanSetCamMode(Gothic_II_Addon::oCAIHuman* self, void* edx, const Gothic_II_Addon::zSTRING& mode, int force) {
+    if (g_cameraTraceEnabled) CameraTraceLog("CALL oCAIHuman::SetCamMode mode='%s' force=%d human=%p", mode.ToChar(), force, self);
+    static_cast<HumanSetCamModeHook>(*g_hookHumanSetCamMode)(self, edx, mode, force);
+    if (g_cameraTraceEnabled) { LogHumanCameraState("AFTER oCAIHuman::SetCamMode", self); LogCameraTraceSnapshot("AFTER oCAIHuman::SetCamMode"); }
+}
+static void InstallCameraTraceHooks() {
+    InstallTraceHook(g_hookConsoleEval, 0x004A1AD0, static_cast<CameraConsoleHook>(&Hooked_ConsoleEval), "Console_EvalFunc");
+    InstallTraceHook(g_hookAIFirstPerson, 0x004A40E0, static_cast<CameraVoidHook>(&Hooked_AIFirstPerson), "AI_FirstPerson");
+    InstallTraceHook(g_hookAINormal, 0x004A4370, static_cast<CameraVoidHook>(&Hooked_AINormal), "AI_Normal");
+    InstallTraceHook(g_hookCheckKeys, 0x004A45C0, static_cast<CameraVoidHook>(&Hooked_CheckKeys), "CheckKeys");
+    InstallTraceHook(g_hookChangeCamBySituation, 0x0069CD60, static_cast<HumanVoidHook>(&Hooked_ChangeCamBySituation), "ChangeCamModeBySituation");
+    InstallTraceHook(g_hookSetCamModeMob, 0x00695570, static_cast<HumanMobHook>(&Hooked_SetCamModeMob), "SetCamModeMob");
+    InstallTraceHook(g_hookChangeCamMode, 0x00695780, static_cast<HumanChangeCamModeHook>(&Hooked_HumanChangeCamMode), "oCAIHuman::ChangeCamMode");
+    InstallTraceHook(g_hookHumanSetCamMode, 0x00695A60, static_cast<HumanSetCamModeHook>(&Hooked_HumanSetCamMode), "oCAIHuman::SetCamMode");
+}
+static void RemoveCameraTraceHooks() {
+    if (g_hookHumanSetCamMode) { g_hookHumanSetCamMode->Detach(); delete g_hookHumanSetCamMode; g_hookHumanSetCamMode = nullptr; }
+    if (g_hookChangeCamMode) { g_hookChangeCamMode->Detach(); delete g_hookChangeCamMode; g_hookChangeCamMode = nullptr; }
+    if (g_hookSetCamModeMob) { g_hookSetCamModeMob->Detach(); delete g_hookSetCamModeMob; g_hookSetCamModeMob = nullptr; }
+    if (g_hookChangeCamBySituation) { g_hookChangeCamBySituation->Detach(); delete g_hookChangeCamBySituation; g_hookChangeCamBySituation = nullptr; }
+    if (g_hookCheckKeys) { g_hookCheckKeys->Detach(); delete g_hookCheckKeys; g_hookCheckKeys = nullptr; }
+    if (g_hookAINormal) { g_hookAINormal->Detach(); delete g_hookAINormal; g_hookAINormal = nullptr; }
+    if (g_hookAIFirstPerson) { g_hookAIFirstPerson->Detach(); delete g_hookAIFirstPerson; g_hookAIFirstPerson = nullptr; }
+    if (g_hookConsoleEval) { g_hookConsoleEval->Detach(); delete g_hookConsoleEval; g_hookConsoleEval = nullptr; }
+}
+
 void Game_Entry() {}
 
 int Change_FirstPersonPluginEnabled(zCOptionEntry& entry) {
@@ -186,6 +297,7 @@ int Change_FirstPersonPluginEnabled(zCOptionEntry& entry) {
 
 void Game_Init() {
     InitializeCameraTracePath();
+    InstallCameraTraceHooks();
 
     if (!zoptions) return;
     zoptions->InsertChangeHandler("zFirstPerson", "Enabled", Change_FirstPersonPluginEnabled);
@@ -193,6 +305,7 @@ void Game_Init() {
 }
 
 void Game_Exit() {
+    RemoveCameraTraceHooks();
     if (g_cameraTraceEnabled) {
         CameraTraceLog("=== TRACE STOPPED: plugin exit ===");
         g_cameraTraceEnabled = false;
