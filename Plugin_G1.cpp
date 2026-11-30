@@ -55,8 +55,15 @@ static const float kMaximumPositionLag = 2.0f;
 static const float kTeleportSnapDistance = 50.0f;
 static const float kMillisecondsToSeconds = 0.001f;
 
-// Per-frame blend factor for the horizontal yaw direction.
-static const float kYawSmoothing = 0.15f;
+// Per-frame blend factor for the horizontal yaw direction (lag about 3x
+// shorter than with 0.15).
+static const float kYawSmoothing = 0.45f;
+
+// Horizontal FOV in first-person. Plugin_G1_other.cpp uses 120; this plugin
+// uses 125. Vertical FOV follows from the viewport aspect.
+static const float kHorizontalFovDegrees = 125.0f;
+static const float kFovToleranceDegrees = 0.01f;
+static const float kPiValue = 3.14159265358979f;
 
 static void UpdatePitchInput() {
     float mouseX = 0.0f;
@@ -77,6 +84,63 @@ static float ComputeNeckFactor() {
     if (linear < 0.0f) linear = 0.0f;
     if (linear > 1.0f) linear = 1.0f;
     return linear * linear * (3.0f - 2.0f * linear);
+}
+
+// ---------------------------------------------------------------------------
+// Field of view. The engine can overwrite it, so it is reapplied every frame
+// while the head camera is active and the original value is restored after.
+// ---------------------------------------------------------------------------
+struct FovState {
+    Gothic_I_Classic::zCCamera* camera = nullptr;
+    float originalH = 0.0f;
+    float originalV = 0.0f;
+};
+static FovState g_fov;
+
+static void RestoreFov() {
+    // Restore only if the camera is still the active game camera; a stale
+    // pointer after a level change must not be touched.
+    if (g_fov.camera &&
+        Gothic_I_Classic::ogame &&
+        Gothic_I_Classic::ogame->camera == g_fov.camera)
+        g_fov.camera->SetFOV(g_fov.originalH, g_fov.originalV);
+    g_fov = FovState();
+}
+
+static void UpdateFov(bool apply) {
+    if (!apply) {
+        RestoreFov();
+        return;
+    }
+    Gothic_I_Classic::zCCamera* camera =
+        Gothic_I_Classic::ogame ? Gothic_I_Classic::ogame->camera : nullptr;
+    if (!camera)
+        return;
+
+    if (g_fov.camera != camera) {
+        RestoreFov();
+        camera->GetFOV(g_fov.originalH, g_fov.originalV);
+        if (!std::isfinite(g_fov.originalH) || !std::isfinite(g_fov.originalV)) {
+            g_fov = FovState();
+            return;
+        }
+        g_fov.camera = camera;
+    }
+
+    const float width = camera->vpData.xdimFloat;
+    const float height = camera->vpData.ydimFloat;
+    const float aspect = (width > 0.0f && height > 0.0f) ? width / height : 4.0f / 3.0f;
+    const float targetH = kHorizontalFovDegrees;
+    const float targetV = 2.0f *
+        std::atan(std::tan(targetH * 0.5f * kPiValue / 180.0f) / aspect) *
+        180.0f / kPiValue;
+
+    float currentH = 0.0f;
+    float currentV = 0.0f;
+    camera->GetFOV(currentH, currentV);
+    if (std::fabs(currentH - targetH) > kFovToleranceDegrees ||
+        std::fabs(currentV - targetV) > kFovToleranceDegrees)
+        camera->SetFOV(targetH, targetV);
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +249,7 @@ static void HideHeadAttachments(Gothic_I_Classic::zCModel* model) {
 }
 
 static void ResetHeadState() {
+    RestoreFov();
     RestoreHiddenAttachments();
     ReleaseSavedHeadVisual();
     g_head = HeadState();
@@ -372,6 +437,7 @@ static void ApplyHeadCamera(
 
     UpdateHeadVisibility(bind, npc);
     UpdateBodyAlpha(bind, npc);
+    UpdateFov(bind);
     if (!bind || !g_head.node) {
         g_yawValid = false;
         g_position.valid = false;
