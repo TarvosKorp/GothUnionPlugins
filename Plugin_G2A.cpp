@@ -31,6 +31,30 @@ struct CameraTraceSnapshot {
 
 static CameraTraceSnapshot g_cameraTraceLast = {};
 
+static void CameraTraceLog(const char* format, ...);
+
+struct CameraTraceCallCounters {
+    unsigned long long firstPerson = 0;
+    unsigned long long normal = 0;
+    unsigned long long checkKeys = 0;
+    unsigned long long changeBySituation = 0;
+};
+static CameraTraceCallCounters g_cameraTraceCalls = {};
+
+static void ResetCameraTraceCallCounters() {
+    g_cameraTraceCalls = {};
+}
+
+static void LogCameraTraceCallSummary() {
+    CameraTraceLog(
+        "CALL SUMMARY | AI_FirstPerson=%llu AI_Normal=%llu CheckKeys=%llu ChangeCamModeBySituation=%llu",
+        g_cameraTraceCalls.firstPerson,
+        g_cameraTraceCalls.normal,
+        g_cameraTraceCalls.checkKeys,
+        g_cameraTraceCalls.changeBySituation);
+}
+
+
 static void CopyTraceString(char* destination, size_t capacity, const char* source) {
     if (!source) source = "";
     strncpy_s(destination, capacity, source, _TRUNCATE);
@@ -234,21 +258,22 @@ static int __fastcall Hooked_ConsoleEval(Gothic_II_Addon::zCAICamera* self, void
     return handled;
 }
 static void __fastcall Hooked_AIFirstPerson(Gothic_II_Addon::zCAICamera* self, void* edx) {
-    if (g_cameraTraceEnabled) CameraTraceLog("CALL AI_FirstPerson camera=%p", self);
+    if (g_cameraTraceEnabled) ++g_cameraTraceCalls.firstPerson;
     static_cast<CameraVoidHook>(*g_hookAIFirstPerson)(self, edx);
     if (g_cameraTraceEnabled) LogCameraTraceSnapshot("AFTER AI_FirstPerson");
 }
 static void __fastcall Hooked_AINormal(Gothic_II_Addon::zCAICamera* self, void* edx) {
-    if (g_cameraTraceEnabled) CameraTraceLog("CALL AI_Normal camera=%p", self);
+    if (g_cameraTraceEnabled) ++g_cameraTraceCalls.normal;
     static_cast<CameraVoidHook>(*g_hookAINormal)(self, edx);
     if (g_cameraTraceEnabled) LogCameraTraceSnapshot("AFTER AI_Normal");
 }
 static void __fastcall Hooked_CheckKeys(Gothic_II_Addon::zCAICamera* self, void* edx) {
+    if (g_cameraTraceEnabled) ++g_cameraTraceCalls.checkKeys;
     static_cast<CameraVoidHook>(*g_hookCheckKeys)(self, edx);
     if (g_cameraTraceEnabled) LogCameraTraceSnapshot("AFTER CheckKeys");
 }
 static void __fastcall Hooked_ChangeCamBySituation(Gothic_II_Addon::oCAIHuman* self, void* edx) {
-    if (g_cameraTraceEnabled) LogHumanCameraState("HUMAN STATE before ChangeCamModeBySituation", self);
+    if (g_cameraTraceEnabled) ++g_cameraTraceCalls.changeBySituation;
     static_cast<HumanVoidHook>(*g_hookChangeCamBySituation)(self, edx);
     if (g_cameraTraceEnabled) { LogHumanCameraState("HUMAN STATE after ChangeCamModeBySituation", self); LogCameraTraceSnapshot("AFTER ChangeCamModeBySituation"); }
 }
@@ -307,6 +332,7 @@ void Game_Init() {
 void Game_Exit() {
     RemoveCameraTraceHooks();
     if (g_cameraTraceEnabled) {
+        LogCameraTraceCallSummary();
         CameraTraceLog("=== TRACE STOPPED: plugin exit ===");
         g_cameraTraceEnabled = false;
     }
@@ -323,9 +349,11 @@ void Game_Loop() {
         g_cameraTraceSnapshotValid = false;
 
         if (g_cameraTraceEnabled) {
+            ResetCameraTraceCallCounters();
             CameraTraceLog("=== TRACE STARTED: ']' pressed ===");
             LogCameraTraceSnapshot("INITIAL STATE");
         } else {
+            LogCameraTraceCallSummary();
             CameraTraceLog("=== TRACE STOPPED: ']' pressed ===");
         }
         return;

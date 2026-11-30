@@ -40,3 +40,13 @@ Likely minimal implementation: activate native FP mode and suppress automatic ca
 - Previous logger sampled fields only; new CInvoke hooks log function calls and selected arguments/state transitions.
 - Do not run GitHub Actions/workflows; the user builds and tests manually.
 - Keep all changes for a task in one commit.
+
+
+## Log volume optimization (2026-11-30)
+The initial call-level trace produced excessive repeated CALL lines, especially repeated AI_FirstPerson invocations. These functions can be called continuously, so individual calls are no longer written:
+- AI_FirstPerson
+- AI_Normal
+- CheckKeys
+- ChangeCamModeBySituation
+
+Instead, the plugin counts their invocations in memory and writes one CALL SUMMARY line when tracing stops. State snapshots remain change-only; the function hooks still sample the state after execution, so meaningful transitions are preserved. Console commands and explicit camera-mode requests (SetCamModeMob, ChangeCamMode, SetCamMode) remain individually logged because their arguments are useful to identify the cause of a transition.
