@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdarg>
 
 namespace GOTHIC_ENGINE {
 
@@ -204,7 +205,7 @@ void Game_Loop() {
     if (!g_firstPersonPluginEnabled || !Gothic_II_Addon::zinput) return;
 
     // KEY_RBRACKET is the Gothic/DirectInput scan code for ']'.
-    if (Gothic_II_Addon::zinput->KeyToggled(Gothic_II_Addon::KEY_RBRACKET)) {
+    if (Gothic_II_Addon::zinput->KeyToggled(KEY_RBRACKET)) {
         g_cameraTraceEnabled = !g_cameraTraceEnabled;
         g_cameraTraceSnapshotValid = false;
 
@@ -219,10 +220,10 @@ void Game_Loop() {
 
     if (!g_cameraTraceEnabled) return;
 
-    if (Gothic_II_Addon::zinput->KeyToggled(Gothic_II_Addon::KEY_F))
+    if (Gothic_II_Addon::zinput->KeyToggled(KEY_F))
         CameraTraceLog("INPUT: F pressed");
 
-    if (Gothic_II_Addon::zinput->KeyToggled(Gothic_II_Addon::KEY_LBRACKET))
+    if (Gothic_II_Addon::zinput->KeyToggled(KEY_LBRACKET))
         CameraTraceLog("INPUT: '[' pressed");
 
     LogCameraTraceSnapshot("CAMERA STATE CHANGED");
