@@ -1,0 +1,108 @@
+[2026-11-30 12:17:38.611] HOOK INSTALLED: Console_EvalFunc at 004A1AD0
+[2026-11-30 12:17:38.611] HOOK INSTALLED: AI_FirstPerson at 004A40E0
+[2026-11-30 12:17:38.611] HOOK INSTALLED: AI_Normal at 004A4370
+[2026-11-30 12:17:38.611] HOOK INSTALLED: CheckKeys at 004A45C0
+[2026-11-30 12:17:38.611] HOOK INSTALLED: ChangeCamModeBySituation at 0069CD60
+[2026-11-30 12:17:38.612] HOOK INSTALLED: SetCamModeMob at 00695570
+[2026-11-30 12:17:38.612] HOOK INSTALLED: oCAIHuman::ChangeCamMode at 00695780
+[2026-11-30 12:17:38.612] HOOK INSTALLED: oCAIHuman::SetCamMode at 00695A60
+[2026-11-30 12:17:54.600] === TRACE STARTED: ']' pressed ===
+[2026-11-30 12:17:54.600] INITIAL STATE | camera=323EA940 mode='CAMMODNORMAL' oldCamSys='' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:17:54.619] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=0
+[2026-11-30 12:17:54.619] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:17:57.041] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:17:57.066] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODNORMAL' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:17:57.066] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:17:57.743] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:17:57.762] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODNORMAL' firstPerson=0 sysChanged=1 bCamChanges=0 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:17:57.762] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:17:58.804] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:17:58.824] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:00.346] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:00.365] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:03.181] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:03.200] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:06.898] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:06.914] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:07.489] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:07.521] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=-1
+[2026-11-30 12:18:07.522] CALL oCAIHuman::SetCamMode mode='CAMMODMOBBENCH' force=0 human=2FF49720
+[2026-11-30 12:18:12.091] CALL oCAIHuman::SetCamMode mode='CAMMODMOBBENCH' force=0 human=2FF49720
+[2026-11-30 12:18:12.092] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:12.109] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=0
+[2026-11-30 12:18:12.110] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:12.695] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:12.712] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:16.142] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:16.159] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:17.979] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:18.008] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=-1
+[2026-11-30 12:18:18.008] CALL oCAIHuman::SetCamMode mode='CAMMODMOBDEFAULT' force=0 human=2FF49720
+[2026-11-30 12:18:19.978] CALL oCAIHuman::SetCamMode mode='CAMMODMOBDEFAULT' force=0 human=2FF49720
+[2026-11-30 12:18:19.978] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:19.994] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=0
+[2026-11-30 12:18:19.996] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:21.403] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:21.404] CALL SUMMARY | AI_FirstPerson=1378 AI_Normal=122 CheckKeys=3000 ChangeCamModeBySituation=1500
+[2026-11-30 12:18:21.404] === TRACE STOPPED: ']' pressed ===
+[2026-11-30 12:18:29.022] === TRACE STARTED: ']' pressed ===
+[2026-11-30 12:18:29.022] INITIAL STATE | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODNORMAL' firstPerson=0 sysChanged=1 bCamChanges=0 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:29.029] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:29.413] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:29.426] INPUT: '[' pressed
+[2026-11-30 12:18:29.430] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODNORMAL' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:29.430] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:29.897] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:29.931] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=-1
+[2026-11-30 12:18:29.931] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODMOBDEFAULT' oldCamSys='CAMMODFIRSTPERSON' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:29.931] CALL oCAIHuman::SetCamMode mode='CAMMODMOBDEFAULT' force=0 human=2FF49720
+[2026-11-30 12:18:31.995] CALL oCAIHuman::SetCamMode mode='CAMMODMOBDEFAULT' force=0 human=2FF49720
+[2026-11-30 12:18:31.995] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:32.010] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=0
+[2026-11-30 12:18:32.011] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODMOBDEFAULT' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:32.011] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:32.614] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:32.633] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:33.665] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:33.689] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:34.883] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:34.902] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:39.248] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:39.267] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:39.880] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:39.907] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=-1
+[2026-11-30 12:18:39.907] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODMOBBENCH' oldCamSys='CAMMODFIRSTPERSON' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:39.907] CALL oCAIHuman::SetCamMode mode='CAMMODMOBBENCH' force=0 human=2FF49720
+[2026-11-30 12:18:43.727] CALL oCAIHuman::SetCamMode mode='CAMMODMOBBENCH' force=0 human=2FF49720
+[2026-11-30 12:18:43.728] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:43.745] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=0
+[2026-11-30 12:18:43.746] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODMOBBENCH' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:43.746] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:44.344] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:44.368] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:47.811] CALL oCAIHuman::SetCamMode mode='CAMMODRUN' force=1 human=2FF49720
+[2026-11-30 12:18:47.829] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:48.754] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:48.778] CAMERA STATE CHANGED | camera=323EA940 mode='CAMMODDIALOG' oldCamSys='CAMMODFIRSTPERSON' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:48.799] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=-1
+[2026-11-30 12:18:52.381] CAMERA STATE CHANGED | camera=323EA940 mode='CAMMODNORMAL' oldCamSys='CAMMODDIALOG' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:52.392] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=0
+[2026-11-30 12:18:52.392] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODNORMAL' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:52.392] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:52.916] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:53.098] CALL oCAIHuman::SetCamMode mode='CAMMODMELEE' force=0 human=2FF49720
+[2026-11-30 12:18:53.118] CALL oCAIHuman::SetCamMode mode='CAMMODMELEE' force=0 human=2FF49720
+[2026-11-30 12:18:53.138] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=-1
+[2026-11-30 12:18:53.138] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODMELEE' oldCamSys='CAMMODFIRSTPERSON' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:53.139] CALL oCAIHuman::SetCamMode mode='CAMMODMELEE' force=0 human=2FF49720
+[2026-11-30 12:18:53.351] CALL oCAIHuman::SetCamMode mode='CAMMODMELEE' force=0 human=2FF49720
+[2026-11-30 12:18:53.369] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=1 human=2FF49720
+[2026-11-30 12:18:56.940] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=0 human=2FF49720
+[2026-11-30 12:18:56.960] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=0
+[2026-11-30 12:18:56.960] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODFIRSTPERSON' oldCamSys='CAMMODMELEE' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:18:56.961] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=0 human=2FF49720
+[2026-11-30 12:18:58.695] CALL oCAIHuman::SetCamMode mode='CAMMODNORMAL' force=0 human=2FF49720
+[2026-11-30 12:18:58.714] HUMAN STATE after ChangeCamModeBySituation | human=2FF49720 aiCam=323EA940 thirdPersonFallback=-1
+[2026-11-30 12:18:58.714] AFTER ChangeCamModeBySituation | camera=323EA940 mode='CAMMODDEATH' oldCamSys='CAMMODFIRSTPERSON' firstPerson=0 sysChanged=1 bCamChanges=1 rotate=1 translate=1 collision=1 playerIsMovable=1 followIdealPos=1 cutscene=0 camVob=32826AA8 target=27FBBDF0
+[2026-11-30 12:19:02.234] CALL SUMMARY | AI_FirstPerson=847 AI_Normal=750 CheckKeys=3194 ChangeCamModeBySituation=1809
+[2026-11-30 12:19:02.234] === TRACE STOPPED: ']' pressed ===
