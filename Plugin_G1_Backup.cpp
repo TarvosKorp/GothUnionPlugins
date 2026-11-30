@@ -1,0 +1,655 @@
+// zFirstPerson — direct first-person mode toggle for Gothic I Classic.
+//
+// Camera: after the native zCAICamera::DoAI runs, the camera vob is placed at
+// the player position plus a smoothed BIP01 HEAD offset, lifted and pushed
+// forward as in Plugin_G1_other.cpp (plus a neck-compensation term while
+// looking down). Yaw follows the BIP01 root bone (low-pass filtered); pitch is driven
+// by the mouse and clamped. The player's body is kept opaque while the head
+// camera is active.
+// Head: hidden only while this binding is active, re-hidden every frame (the
+// engine re-attaches the head visual on armor changes), restored otherwise.
+// Head attachments (helmet, jaws, anything under the head) are hidden the same
+// way.
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace GOTHIC_ENGINE {
+
+static bool g_nativeFirstPersonActive = false;
+
+// ---------------------------------------------------------------------------
+// zCAICamera::DoAI hook
+// ---------------------------------------------------------------------------
+using DoAIHookFunction =
+    void(__fastcall*)(Gothic_I_Classic::zCAICamera*, void*, Gothic_I_Classic::zCVob*, int&);
+
+static const size_t kDoAIVtableSlot = 4;
+static CInvoke<DoAIHookFunction>* g_doAIHook = nullptr;
+static bool g_doAIHookTried = false;
+
+// ---------------------------------------------------------------------------
+// Pitch (mouse-driven, values as in Plugin_G1_other.cpp)
+// ---------------------------------------------------------------------------
+static const float kMouseDegreesPerUnit = 0.2f;
+static const float kPitchMinDegrees = -85.0f;
+static const float kPitchMaxDegrees = 85.0f;
+static float g_pitchDegrees = 0.0f;
+
+// Camera offsets, as in Plugin_G1_other.cpp. The height is applied on top of
+// the smoothed head offset; the forward offset is along the horizontal view.
+static const float kCameraHeightOffset = 9.0f;
+static const float kCameraForwardOffset = 2.0f;
+
+// Neck compensation: while looking down between the start and full pitch, the
+// camera moves forward by up to kNeckForwardMaximum (smoothstep).
+static const float kNeckForwardStartPitch = 15.0f;
+static const float kNeckForwardFullPitch = 75.0f;
+static const float kNeckForwardMaximum = 15.0f;
+
+// Position smoothing: the head offset relative to the player is low-passed, so
+// the camera does not follow every animation jitter of the head.
+static const float kPositionSmoothingTime = 0.090f;   // seconds
+static const float kHeadPositionInfluence = 0.18f;
+static const float kMaximumPositionLag = 2.0f;
+static const float kTeleportSnapDistance = 50.0f;
+static const float kMillisecondsToSeconds = 0.001f;
+
+// Per-frame blend factor for the horizontal yaw direction (lag about 3x
+// shorter than with 0.15).
+static const float kYawSmoothing = 0.45f;
+
+// Horizontal FOV in first-person. Plugin_G1_other.cpp uses 120; this plugin
+// uses 125. Vertical FOV follows from the viewport aspect.
+static const float kHorizontalFovDegrees = 125.0f;
+static const float kFovToleranceDegrees = 0.01f;
+static const float kPiValue = 3.14159265358979f;
+
+static void UpdatePitchInput() {
+    float mouseX = 0.0f;
+    float mouseY = 0.0f;
+    float mouseWheel = 0.0f;
+    Gothic_I_Classic::zinput->GetMousePos(mouseX, mouseY, mouseWheel);
+
+    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit;
+    if (next < kPitchMinDegrees) next = kPitchMinDegrees;
+    if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
+    g_pitchDegrees = next;
+}
+
+// Smoothstep of the pitch between the neck start and full angles.
+static float ComputeNeckFactor() {
+    const float range = kNeckForwardFullPitch - kNeckForwardStartPitch;
+    float linear = (g_pitchDegrees - kNeckForwardStartPitch) / range;
+    if (linear < 0.0f) linear = 0.0f;
+    if (linear > 1.0f) linear = 1.0f;
+    return linear * linear * (3.0f - 2.0f * linear);
+}
+
+// ---------------------------------------------------------------------------
+// Field of view. The engine can overwrite it, so it is reapplied every frame
+// while the head camera is active and the original value is restored after.
+// ---------------------------------------------------------------------------
+struct FovState {
+    Gothic_I_Classic::zCCamera* camera = nullptr;
+    float originalH = 0.0f;
+    float originalV = 0.0f;
+};
+static FovState g_fov;
+
+static void RestoreFov() {
+    // Restore only if the camera is still the active game camera; a stale
+    // pointer after a level change must not be touched.
+    if (g_fov.camera &&
+        Gothic_I_Classic::ogame &&
+        Gothic_I_Classic::ogame->camera == g_fov.camera)
+        g_fov.camera->SetFOV(g_fov.originalH, g_fov.originalV);
+    g_fov = FovState();
+}
+
+static void UpdateFov(bool apply) {
+    if (!apply) {
+        RestoreFov();
+        return;
+    }
+    Gothic_I_Classic::zCCamera* camera =
+        Gothic_I_Classic::ogame ? Gothic_I_Classic::ogame->camera : nullptr;
+    if (!camera)
+        return;
+
+    if (g_fov.camera != camera) {
+        RestoreFov();
+        camera->GetFOV(g_fov.originalH, g_fov.originalV);
+        if (!std::isfinite(g_fov.originalH) || !std::isfinite(g_fov.originalV)) {
+            g_fov = FovState();
+            return;
+        }
+        g_fov.camera = camera;
+    }
+
+    const float width = camera->vpData.xdimFloat;
+    const float height = camera->vpData.ydimFloat;
+    const float aspect = (width > 0.0f && height > 0.0f) ? width / height : 4.0f / 3.0f;
+    const float targetH = kHorizontalFovDegrees;
+    const float targetV = 2.0f *
+        std::atan(std::tan(targetH * 0.5f * kPiValue / 180.0f) / aspect) *
+        180.0f / kPiValue;
+
+    float currentH = 0.0f;
+    float currentV = 0.0f;
+    camera->GetFOV(currentH, currentV);
+    if (std::fabs(currentH - targetH) > kFovToleranceDegrees ||
+        std::fabs(currentV - targetV) > kFovToleranceDegrees)
+        camera->SetFOV(targetH, targetV);
+}
+
+// ---------------------------------------------------------------------------
+// Head visibility. The saved visual holds one extra reference owned by the
+// plugin; SetNodeVisual takes its own reference for the restored visual.
+// ---------------------------------------------------------------------------
+struct HeadState {
+    Gothic_I_Classic::zCModel* model = nullptr;
+    Gothic_I_Classic::zCModelNodeInst* node = nullptr;
+    Gothic_I_Classic::zCModelNodeInst* rootNode = nullptr;
+    Gothic_I_Classic::zCModelNodeInst* helmetNode = nullptr;
+    Gothic_I_Classic::zCModelNodeInst* jawsNode = nullptr;
+    Gothic_I_Classic::zCVisual* savedVisual = nullptr;
+};
+static HeadState g_head;
+
+// Attachments hidden by the plugin. Each holds one reference to its vob.
+struct HiddenAttachment {
+    Gothic_I_Classic::zCVob* vob;
+    bool originalVisibility;
+};
+static std::vector<HiddenAttachment> g_hiddenAttachments;
+
+static void ReleaseSavedHeadVisual() {
+    if (g_head.savedVisual)
+        g_head.savedVisual->Release();
+    g_head.savedVisual = nullptr;
+}
+
+static void RestoreHiddenAttachments() {
+    for (const HiddenAttachment& hidden : g_hiddenAttachments) {
+        hidden.vob->showVisual = hidden.originalVisibility ? 1 : 0;
+        hidden.vob->Release();
+    }
+    g_hiddenAttachments.clear();
+}
+
+static bool IsNodeAtOrBelow(
+    Gothic_I_Classic::zCModelNodeInst* candidate,
+    Gothic_I_Classic::zCModelNodeInst* ancestor)
+{
+    for (int depth = 0; candidate && depth < 128; ++depth) {
+        if (candidate == ancestor)
+            return true;
+        candidate = candidate->parentNode;
+    }
+    return false;
+}
+
+static bool IsHeadAttachmentNode(Gothic_I_Classic::zCModelNodeInst* node) {
+    return node && (IsNodeAtOrBelow(node, g_head.node) ||
+        node == g_head.helmetNode || node == g_head.jawsNode);
+}
+
+static Gothic_I_Classic::zCModel::zTMdl_NodeVobAttachment* FindAttachment(
+    Gothic_I_Classic::zCModel* model,
+    Gothic_I_Classic::zCVob* vob)
+{
+    const int count = model->attachedVobList.GetNumInList();
+    for (int index = 0; index < count; ++index) {
+        Gothic_I_Classic::zCModel::zTMdl_NodeVobAttachment& attachment =
+            model->attachedVobList[index];
+        if (attachment.vob == vob)
+            return &attachment;
+    }
+    return nullptr;
+}
+
+// Hides head attachments, including ones the engine attached after the last
+// frame. Attachments that were detached or moved off the head are restored.
+static void HideHeadAttachments(Gothic_I_Classic::zCModel* model) {
+    for (size_t index = 0; index < g_hiddenAttachments.size();) {
+        HiddenAttachment& hidden = g_hiddenAttachments[index];
+        Gothic_I_Classic::zCModel::zTMdl_NodeVobAttachment* attachment =
+            FindAttachment(model, hidden.vob);
+        if (attachment && IsHeadAttachmentNode(attachment->mnode)) {
+            ++index;
+            continue;
+        }
+        hidden.vob->showVisual = hidden.originalVisibility ? 1 : 0;
+        hidden.vob->Release();
+        g_hiddenAttachments.erase(g_hiddenAttachments.begin() + index);
+    }
+
+    const int count = model->attachedVobList.GetNumInList();
+    for (int index = 0; index < count; ++index) {
+        Gothic_I_Classic::zCModel::zTMdl_NodeVobAttachment& attachment =
+            model->attachedVobList[index];
+        if (!attachment.vob || !IsHeadAttachmentNode(attachment.mnode))
+            continue;
+
+        bool known = false;
+        for (const HiddenAttachment& hidden : g_hiddenAttachments) {
+            if (hidden.vob == attachment.vob) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            g_hiddenAttachments.push_back(
+                { attachment.vob, attachment.vob->showVisual != 0 });
+            attachment.vob->AddRef();
+        }
+        attachment.vob->showVisual = 0;
+    }
+}
+
+static void ResetHeadState() {
+    RestoreFov();
+    RestoreHiddenAttachments();
+    ReleaseSavedHeadVisual();
+    g_head = HeadState();
+}
+
+// Hides or restores the BIP01 HEAD visual and its attachments, and refreshes
+// the cached nodes when the model changes.
+static void UpdateHeadVisibility(bool hide, Gothic_I_Classic::oCNpc* npc) {
+    Gothic_I_Classic::zCModel* model = npc ? npc->GetModel() : nullptr;
+    if (model != g_head.model) {
+        // The model changed or disappeared: the saved visual belongs to the old
+        // model, so only drop the plugin's reference.
+        ResetHeadState();
+        g_head.model = model;
+        if (model) {
+            Gothic_I_Classic::zSTRING headName("BIP01 HEAD");
+            g_head.node = model->SearchNode(headName);
+            Gothic_I_Classic::zSTRING rootName("BIP01");
+            g_head.rootNode = model->SearchNode(rootName);
+            Gothic_I_Classic::zSTRING helmetName("ZS_HELMET");
+            g_head.helmetNode = model->SearchNode(helmetName);
+            Gothic_I_Classic::zSTRING jawsName("ZS_JAWS");
+            g_head.jawsNode = model->SearchNode(jawsName);
+        }
+    }
+    if (!g_head.model || !g_head.node)
+        return;
+
+    if (hide) {
+        // The engine re-attaches the head visual when the armor changes. Keep
+        // the new visual as the restore target and hide it again.
+        Gothic_I_Classic::zCVisual* current = g_head.node->nodeVisual;
+        if (current) {
+            if (current != g_head.savedVisual) {
+                current->AddRef();
+                ReleaseSavedHeadVisual();
+                g_head.savedVisual = current;
+            }
+            g_head.model->SetNodeVisual(g_head.node, nullptr, 0);
+        }
+        HideHeadAttachments(g_head.model);
+    }
+    else {
+        if (g_head.savedVisual) {
+            if (g_head.node->nodeVisual == nullptr)
+                g_head.model->SetNodeVisual(g_head.node, g_head.savedVisual, 0);
+            ReleaseSavedHeadVisual();
+        }
+        RestoreHiddenAttachments();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Camera binding
+// ---------------------------------------------------------------------------
+static bool CanBindHeadCamera(
+    Gothic_I_Classic::zCAICamera* camera,
+    Gothic_I_Classic::zCVob* hostVob)
+{
+    if (!g_nativeFirstPersonActive || !camera || !Gothic_I_Classic::player)
+        return false;
+    if (camera != Gothic_I_Classic::zCAICamera::current)
+        return false;
+    if (camera->camVob != hostVob || !camera->camVob)
+        return false;
+    if (camera->target != Gothic_I_Classic::player)
+        return false;
+    if (camera->inCutsceneMode || camera->dialogCam != nullptr)
+        return false;
+    if (std::strcmp(camera->curcammode.ToChar(), "CAMMODFIRSTPERSON") != 0)
+        return false;
+    return true;
+}
+
+// Body alpha: the engine fades the player's body when the camera is inside it.
+// Forced opaque while the head camera is active; the original values are
+// restored when it is released.
+struct BodyAlphaState {
+    Gothic_I_Classic::oCNpc* npc = nullptr;
+    bool alphaEnabled = false;
+    float alpha = 1.0f;
+};
+static BodyAlphaState g_bodyAlpha;
+
+static void UpdateBodyAlpha(bool bind, Gothic_I_Classic::oCNpc* npc) {
+    if (bind && npc) {
+        if (g_bodyAlpha.npc != npc) {
+            g_bodyAlpha.npc = npc;
+            g_bodyAlpha.alphaEnabled = npc->visualAlphaEnabled != 0;
+            g_bodyAlpha.alpha = npc->visualAlpha;
+        }
+        npc->visualAlphaEnabled = 0;
+        npc->visualAlpha = 1.0f;
+        return;
+    }
+    if (g_bodyAlpha.npc) {
+        // Restore only if it is still the same controlled player object.
+        if (g_bodyAlpha.npc == npc) {
+            npc->visualAlphaEnabled = g_bodyAlpha.alphaEnabled ? 1 : 0;
+            npc->visualAlpha = g_bodyAlpha.alpha;
+        }
+        g_bodyAlpha.npc = nullptr;
+    }
+}
+
+// Low-pass state of the horizontal yaw direction.
+static bool g_yawValid = false;
+static float g_yawX = 0.0f;
+static float g_yawZ = 0.0f;
+
+// Low-pass state of the head offset relative to the player position.
+struct PositionState {
+    bool valid = false;
+    Gothic_I_Classic::zVEC3 smoothedHeadOffset;
+    Gothic_I_Classic::zVEC3 previousPlayerPosition;
+    Gothic_I_Classic::zVEC3 previousHeadPosition;
+};
+static PositionState g_position;
+
+// Returns the camera base position: the player position, the smoothed head
+// offset and the height offset. Snaps on the first frame, after a teleport
+// and when no valid frame time is available.
+static Gothic_I_Classic::zVEC3 ComputeCameraBasePosition(
+    Gothic_I_Classic::oCNpc* npc,
+    const Gothic_I_Classic::zVEC3& headPos)
+{
+    const Gothic_I_Classic::zVEC3 playerPos = npc->GetPositionWorld();
+    const Gothic_I_Classic::zVEC3 headOffset = headPos - playerPos;
+
+    const bool timerValid =
+        Gothic_I_Classic::ztimer != nullptr &&
+        std::isfinite(Gothic_I_Classic::ztimer->frameTimeFloat) &&
+        Gothic_I_Classic::ztimer->frameTimeFloat >= 0.0f;
+    const float deltaTime = timerValid
+        ? Gothic_I_Classic::ztimer->frameTimeFloat * kMillisecondsToSeconds
+        : 0.0f;
+
+    bool snap = !g_position.valid || !timerValid;
+    if (!snap) {
+        const float playerTravel =
+            playerPos.Distance(g_position.previousPlayerPosition);
+        const float headTravel =
+            headPos.Distance(g_position.previousHeadPosition);
+        snap = playerTravel > kTeleportSnapDistance ||
+            headTravel > kTeleportSnapDistance;
+    }
+
+    if (snap) {
+        g_position.smoothedHeadOffset = headOffset;
+    }
+    else {
+        const Gothic_I_Classic::zVEC3 stable = g_position.smoothedHeadOffset;
+        // Only part of the animated displacement away from the stable offset
+        // reaches the filter.
+        const Gothic_I_Classic::zVEC3 target =
+            stable + (headOffset - stable) *
+                Gothic_I_Classic::zVEC3(kHeadPositionInfluence);
+        const float alpha =
+            1.0f - std::exp(-deltaTime / kPositionSmoothingTime);
+        Gothic_I_Classic::zVEC3 smoothed =
+            stable + (target - stable) * Gothic_I_Classic::zVEC3(alpha);
+
+        const Gothic_I_Classic::zVEC3 lagVector = smoothed - headOffset;
+        const float lag = lagVector.Length();
+        if (lag > kMaximumPositionLag && lag > 0.0f)
+            smoothed = headOffset +
+                lagVector * Gothic_I_Classic::zVEC3(kMaximumPositionLag / lag);
+        g_position.smoothedHeadOffset = smoothed;
+    }
+
+    g_position.valid = true;
+    g_position.previousPlayerPosition = playerPos;
+    g_position.previousHeadPosition = headPos;
+
+    return playerPos + g_position.smoothedHeadOffset +
+        Gothic_I_Classic::zVEC3(0.0f, kCameraHeightOffset, 0.0f);
+}
+
+static void ApplyHeadCamera(
+    Gothic_I_Classic::zCAICamera* camera,
+    Gothic_I_Classic::zCVob* hostVob)
+{
+    Gothic_I_Classic::oCNpc* npc = Gothic_I_Classic::player;
+    const bool bind = CanBindHeadCamera(camera, hostVob);
+
+    UpdateHeadVisibility(bind, npc);
+    UpdateBodyAlpha(bind, npc);
+    UpdateFov(bind);
+    if (!bind || !g_head.node) {
+        g_yawValid = false;
+        g_position.valid = false;
+        return;
+    }
+
+    UpdatePitchInput();
+
+    Gothic_I_Classic::zVEC3 forward;
+    Gothic_I_Classic::zCVob* camVob = camera->camVob;
+    // Copy: keeps every matrix element the engine set, only the basis and
+    // position below are replaced.
+    Gothic_I_Classic::zMAT4 cameraWorld = camVob->trafoObjToWorld;
+
+    // Head node world position (used for the position offset).
+    const Gothic_I_Classic::zMAT4 headWorld =
+        npc->GetTrafoModelNodeToWorld(g_head.node);
+    const Gothic_I_Classic::zVEC3 headPos = headWorld.GetTranslation();
+
+    // Yaw: horizontal direction of the BIP01 root bone (not NECK, not PELVIS:
+    // the pelvis tilts in combat poses). Falls back to the body facing when
+    // the bone is missing.
+    if (g_head.rootNode) {
+        // The root bone's facing is rotated 90 degrees relative to the body.
+        // Rotate it back (checked in game: the opposite sign looked backward).
+        const Gothic_I_Classic::zVEC3 rootAt =
+            npc->GetTrafoModelNodeToWorld(g_head.rootNode).GetAtVector();
+        forward = Gothic_I_Classic::zVEC3(rootAt[VZ], 0.0f, -rootAt[VX]);
+    }
+    else {
+        forward = npc->GetAtVectorWorld();
+    }
+    forward[VY] = 0.0f;
+    float forwardLen = std::sqrt(
+        forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
+    if (forwardLen < 0.2f) {
+        // Head pointing straight up or down: fall back to the body facing.
+        forward = npc->GetAtVectorWorld();
+        forward[VY] = 0.0f;
+        forwardLen = std::sqrt(
+            forward[VX] * forward[VX] + forward[VZ] * forward[VZ]);
+        if (forwardLen < 1e-6f)
+            return;
+    }
+    forward[VX] /= forwardLen;
+    forward[VZ] /= forwardLen;
+
+    // Low-pass filter on the horizontal direction to damp animation jitter.
+    if (!g_yawValid) {
+        g_yawX = forward[VX];
+        g_yawZ = forward[VZ];
+        g_yawValid = true;
+    } else {
+        g_yawX += (forward[VX] - g_yawX) * kYawSmoothing;
+        g_yawZ += (forward[VZ] - g_yawZ) * kYawSmoothing;
+    }
+    const float smoothedLen = std::sqrt(g_yawX * g_yawX + g_yawZ * g_yawZ);
+    if (smoothedLen < 1e-6f) {
+        g_yawValid = false;
+        return;
+    }
+    forward = Gothic_I_Classic::zVEC3(
+        g_yawX / smoothedLen, 0.0f, g_yawZ / smoothedLen);
+
+    // Right: horizontal and perpendicular to forward. Pick the sign that
+    // matches the engine's current right vector.
+    Gothic_I_Classic::zVEC3 right(forward[VZ], 0.0f, -forward[VX]);
+    const Gothic_I_Classic::zVEC3 engineRight = camVob->trafoObjToWorld.GetRightVector();
+    if (right[VX] * engineRight[VX] + right[VZ] * engineRight[VZ] < 0.0f) {
+        right[VX] = -right[VX];
+        right[VZ] = -right[VZ];
+    }
+
+    // Pitch: rotate forward/up around the right axis. Positive pitch looks down.
+    const float radians = g_pitchDegrees * 3.14159265358979f / 180.0f;
+    const float cs = std::cos(radians);
+    const float sn = std::sin(radians);
+    Gothic_I_Classic::zVEC3 at(
+        forward[VX] * cs,
+        -sn,
+        forward[VZ] * cs);
+    Gothic_I_Classic::zVEC3 up(
+        forward[VX] * sn,
+        cs,
+        forward[VZ] * sn);
+
+    // Position: smoothed base plus a forward push that grows when looking down.
+    const float forwardDistance =
+        kCameraForwardOffset + kNeckForwardMaximum * ComputeNeckFactor();
+    const Gothic_I_Classic::zVEC3 basePos = ComputeCameraBasePosition(npc, headPos);
+    const Gothic_I_Classic::zVEC3 eyePos =
+        basePos + forward * Gothic_I_Classic::zVEC3(forwardDistance);
+
+    cameraWorld.SetRightVector(right);
+    cameraWorld.SetUpVector(up);
+    cameraWorld.SetAtVector(at);
+    cameraWorld.SetTranslation(eyePos);
+    camVob->SetTrafoObjToWorld(cameraWorld);
+}
+
+static void __fastcall Hooked_zCAICamera_DoAI(
+    Gothic_I_Classic::zCAICamera* camera,
+    void* ignoredEdx,
+    Gothic_I_Classic::zCVob* hostVob,
+    int& state)
+{
+    static_cast<DoAIHookFunction>(*g_doAIHook)(camera, ignoredEdx, hostVob, state);
+    ApplyHeadCamera(camera, hostVob);
+}
+
+static void InstallDoAIHook() {
+    if (g_doAIHook || g_doAIHookTried)
+        return;
+    Gothic_I_Classic::zCAICamera* camera = Gothic_I_Classic::zCAICamera::GetCurrent();
+    if (!camera)
+        return;
+    g_doAIHookTried = true;
+
+    void** vtable = *reinterpret_cast<void***>(camera);
+    void* entry = vtable[kDoAIVtableSlot];
+    g_doAIHook = new CInvoke<DoAIHookFunction>(
+        entry,
+        static_cast<DoAIHookFunction>(&Hooked_zCAICamera_DoAI),
+        IVK_NORMAL);
+    if (!CCallBack::IsHooked(const_cast<THookInfo&>(g_doAIHook->GetHookInfo()))) {
+        delete g_doAIHook;
+        g_doAIHook = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode switch
+// ---------------------------------------------------------------------------
+static void SetNativeFirstPerson(bool enabled) {
+    Gothic_I_Classic::zCAICamera* camera =
+        Gothic_I_Classic::zCAICamera::current;
+    if (!camera) return;
+
+    // SetMode selects the final preset directly; no AI_FirstPerson/AI_Normal
+    // transition is involved.
+    Gothic_I_Classic::zCAICamera::bCamChanges = 1;
+    Gothic_I_Classic::zSTRING mode(
+        enabled ? "CAMMODFIRSTPERSON" : "CAMMODNORMAL");
+    camera->SetMode(mode, camera->targetVobList);
+    Gothic_I_Classic::zCAICamera::bCamChanges = enabled ? 0 : 1;
+
+    g_pitchDegrees = 0.0f;
+    g_nativeFirstPersonActive = enabled;
+}
+
+void Game_Entry() {}
+void Game_Init() {
+    g_nativeFirstPersonActive = false;
+}
+void Game_Exit() {
+    if (g_nativeFirstPersonActive)
+        SetNativeFirstPerson(false);
+    ResetHeadState();
+}
+void Game_PreLoop() {}
+void Game_Loop() {
+    InstallDoAIHook();
+
+    if (!Gothic_I_Classic::zinput) return;
+    if (!Gothic_I_Classic::zinput->KeyToggled(KEY_HOME)) return;
+
+    SetNativeFirstPerson(!g_nativeFirstPersonActive);
+}
+void Game_PostLoop() {}
+void Game_MenuLoop() {}
+
+TSaveLoadGameInfo& SaveLoadGameInfo = UnionCore::SaveLoadGameInfo;
+
+void Game_SaveBegin() {}
+void Game_SaveEnd() {}
+void Game_LoadBegin_NewGame() { g_nativeFirstPersonActive = false; ResetHeadState(); }
+void Game_LoadEnd_NewGame() {}
+void Game_LoadBegin_SaveGame() { g_nativeFirstPersonActive = false; ResetHeadState(); }
+void Game_LoadEnd_SaveGame() {}
+void Game_LoadBegin_ChangeLevel() { g_nativeFirstPersonActive = false; ResetHeadState(); }
+void Game_LoadEnd_ChangeLevel() {}
+void Game_LoadBegin_Trigger() {}
+void Game_LoadEnd_Trigger() {}
+void Game_Pause() {}
+void Game_Unpause() {}
+void Game_DefineExternals() {}
+void Game_ApplyOptions() {}
+
+#define AppDefault True
+CApplication* lpApplication = !CHECK_THIS_ENGINE ? Null :
+    CApplication::CreateRefApplication(
+        Enabled(AppDefault) Game_Entry,
+        Enabled(AppDefault) Game_Init,
+        Enabled(AppDefault) Game_Exit,
+        Enabled(AppDefault) Game_PreLoop,
+        Enabled(AppDefault) Game_Loop,
+        Enabled(AppDefault) Game_PostLoop,
+        Enabled(AppDefault) Game_MenuLoop,
+        Enabled(AppDefault) Game_SaveBegin,
+        Enabled(AppDefault) Game_SaveEnd,
+        Enabled(AppDefault) Game_LoadBegin_NewGame,
+        Enabled(AppDefault) Game_LoadEnd_NewGame,
+        Enabled(AppDefault) Game_LoadBegin_SaveGame,
+        Enabled(AppDefault) Game_LoadEnd_SaveGame,
+        Enabled(AppDefault) Game_LoadBegin_ChangeLevel,
+        Enabled(AppDefault) Game_LoadEnd_ChangeLevel,
+        Enabled(AppDefault) Game_LoadBegin_Trigger,
+        Enabled(AppDefault) Game_LoadEnd_Trigger,
+        Enabled(AppDefault) Game_Pause,
+        Enabled(AppDefault) Game_Unpause,
+        Enabled(AppDefault) Game_DefineExternals,
+        Enabled(AppDefault) Game_ApplyOptions
+    );
+
+} // namespace GOTHIC_ENGINE

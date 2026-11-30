@@ -59,6 +59,13 @@ static const float kMillisecondsToSeconds = 0.001f;
 // shorter than with 0.15).
 static const float kYawSmoothing = 0.45f;
 
+// How much of the BIP01 root bone yaw is used, by player state (1 = full bone,
+// 0 = body facing only). Changes are blended over time, not switched.
+static const float kYawInfluenceMobsi = 1.0f;      // Mobsi interactions
+static const float kYawInfluenceMovement = 0.2f;   // normal movement
+static const float kYawInfluenceCombat = 0.0f;     // melee and ranged combat
+static const float kYawInfluenceSmoothing = 0.05f; // per-frame blend of the weight
+
 // Horizontal FOV in first-person. Plugin_G1_other.cpp uses 120; this plugin
 // uses 125. Vertical FOV follows from the viewport aspect.
 static const float kHorizontalFovDegrees = 125.0f;
@@ -359,6 +366,15 @@ static void UpdateBodyAlpha(bool bind, Gothic_I_Classic::oCNpc* npc) {
 static bool g_yawValid = false;
 static float g_yawX = 0.0f;
 static float g_yawZ = 0.0f;
+static float g_yawInfluence = kYawInfluenceMovement;
+
+static float YawInfluenceTarget(Gothic_I_Classic::oCNpc* npc) {
+    if (npc->interactMob)
+        return kYawInfluenceMobsi;
+    if (npc->GetWeaponMode() != Gothic_I_Classic::NPC_WEAPON_NONE)
+        return kYawInfluenceCombat;
+    return kYawInfluenceMovement;
+}
 
 // Low-pass state of the head offset relative to the player position.
 struct PositionState {
@@ -484,6 +500,31 @@ static void ApplyHeadCamera(
     }
     forward[VX] /= forwardLen;
     forward[VZ] /= forwardLen;
+
+    // Blend the bone direction toward body facing by the state weight.
+    const float yawTarget = YawInfluenceTarget(npc);
+    if (!g_yawValid)
+        g_yawInfluence = yawTarget;
+    else
+        g_yawInfluence += (yawTarget - g_yawInfluence) * kYawInfluenceSmoothing;
+    if (g_yawInfluence < 1.0f) {
+        Gothic_I_Classic::zVEC3 bodyForward = npc->GetAtVectorWorld();
+        bodyForward[VY] = 0.0f;
+        const float bodyLen = std::sqrt(
+            bodyForward[VX] * bodyForward[VX] +
+            bodyForward[VZ] * bodyForward[VZ]);
+        if (bodyLen > 1e-6f) {
+            const float bx = bodyForward[VX] / bodyLen;
+            const float bz = bodyForward[VZ] / bodyLen;
+            const float mx = bx + (forward[VX] - bx) * g_yawInfluence;
+            const float mz = bz + (forward[VZ] - bz) * g_yawInfluence;
+            const float mLen = std::sqrt(mx * mx + mz * mz);
+            if (mLen > 1e-6f) {
+                forward[VX] = mx / mLen;
+                forward[VZ] = mz / mLen;
+            }
+        }
+    }
 
     // Low-pass filter on the horizontal direction to damp animation jitter.
     if (!g_yawValid) {
