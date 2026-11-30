@@ -1,4 +1,4 @@
-// zFirstPerson — minimal native first-person toggle for Gothic I Classic.
+// zFirstPerson — direct first-person mode toggle for Gothic I Classic.
 namespace GOTHIC_ENGINE {
 
 static bool g_nativeFirstPersonActive = false;
@@ -8,16 +8,13 @@ static void SetNativeFirstPerson(bool enabled) {
         Gothic_I_Classic::zCAICamera::current;
     if (!camera) return;
 
-    if (enabled) {
-        camera->firstPerson = 1;
-        Gothic_I_Classic::zCAICamera::bCamChanges = 0;
-        camera->AI_FirstPerson();
-        Gothic_I_Classic::zCAICamera::bCamChanges = 0;
-    } else {
-        camera->firstPerson = 0;
-        camera->AI_Normal();
-        Gothic_I_Classic::zCAICamera::bCamChanges = 1;
-    }
+    // SetMode selects the final preset directly; no AI_FirstPerson/AI_Normal
+    // transition is involved.
+    Gothic_I_Classic::zCAICamera::bCamChanges = 1;
+    Gothic_I_Classic::zSTRING mode(
+        enabled ? "CAMMODFIRSTPERSON" : "CAMMODNORMAL");
+    camera->SetMode(mode, camera->targetVobList);
+    Gothic_I_Classic::zCAICamera::bCamChanges = enabled ? 0 : 1;
 
     g_nativeFirstPersonActive = enabled;
 }
