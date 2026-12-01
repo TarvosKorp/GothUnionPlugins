@@ -4,7 +4,6 @@
 - Plugin_G1.cpp — Gothic I Classic.
 - Plugin_G2A.cpp — Gothic II Addon, та же логика, отличие: near clip (см. ниже).
 - Plugin.d — общее меню zFirtsPerson (Gothic.ini, секция zFirtsPerson).
-- Plugin_G1_other.cpp — эталон, удалён из рабочей копии (есть в git HEAD). Не править.
 - Компилятора в окружении нет: сборка и проверка в игре — у пользователя.
 
 ## Включение
