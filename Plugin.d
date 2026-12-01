@@ -32,7 +32,17 @@ instance MENU_ZFIRSTPERSON_SETTINGS(C_MENU_DEF)
   items[0]  = "zFirtsPerson:MENUITEM_HEADLINE";
   items[1]  = "zFirtsPerson:MENUITEM_ENABLED";
   items[2]  = "zFirtsPerson:MENUITEM_ENABLED_CHOICE";
-  items[3]  = "UNION_MENUITEM_BACK";
+  items[3]  = "zFirtsPerson:MENUITEM_CAMERA_HEIGHT";
+  items[4]  = "zFirtsPerson:MENUITEM_CAMERA_HEIGHT_SLIDER";
+  items[5]  = "zFirtsPerson:MENUITEM_NECK_FORWARD";
+  items[6]  = "zFirtsPerson:MENUITEM_NECK_FORWARD_SLIDER";
+  items[7]  = "zFirtsPerson:MENUITEM_CAMERA_FORWARD";
+  items[8]  = "zFirtsPerson:MENUITEM_CAMERA_FORWARD_SLIDER";
+  items[9]  = "zFirtsPerson:MENUITEM_FOV";
+  items[10] = "zFirtsPerson:MENUITEM_FOV_SLIDER";
+  items[11] = "zFirtsPerson:MENUITEM_NEAR_CLIP";
+  items[12] = "zFirtsPerson:MENUITEM_NEAR_CLIP_SLIDER";
+  items[13] = "UNION_MENUITEM_BACK";
   flags     = flags | MENU_SHOW_INFO;
 };
 
@@ -100,4 +110,124 @@ instance MENUITEM_ENABLED_CHOICE(C_MENU_ITEM_DEF)
     "aus|an",
     "wył.|wł."
   );
+};
+
+instance C_MENUITEM_SLIDER_BASE(C_MENU_ITEM_DEF)
+{
+  backpic = MENU_SLIDER_BACK_PIC;
+  type = MENU_ITEM_SLIDER;
+  text[0] = "";
+  fontname = MENU_FONT_SMALL;
+  posx = 5500;
+  dimx = 2000;
+  dimy = MENU_SLIDER_DY;
+  onchgsetoptionsection = SECTION;
+  userString[0] = MENU_SLIDER_POS_PIC;
+  flags = flags & ~IT_SELECTABLE;
+  flags = flags | IT_TXT_CENTER;
+};
+
+instance MENUITEM_CAMERA_HEIGHT(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy = MENU_START_Y + MENU_DY * 2;
+  text[0] = Str_GetLocalizedString(
+    "Высота камеры",
+    "Camera height",
+    "Kamerahöhe",
+    "Wysokość kamery"
+  );
+};
+
+instance MENUITEM_CAMERA_HEIGHT_SLIDER(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_SLIDER_BASE();
+  posy = MENU_START_Y + MENU_DY * 2 + MENU_SLIDER_YPLUS;
+  onchgsetoption = "kCameraHeightOffset";
+  // 7 positions, stored by the engine as index / 7.
+  userFloat[0] = 7;
+};
+
+instance MENUITEM_NECK_FORWARD(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy = MENU_START_Y + MENU_DY * 3;
+  text[0] = Str_GetLocalizedString(
+    "Сдвиг шеи при взгляде вниз",
+    "Neck shift when looking down",
+    "Nackenversatz beim Blick nach unten",
+    "Przesunięcie szyi przy patrzeniu w dół"
+  );
+};
+
+instance MENUITEM_NECK_FORWARD_SLIDER(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_SLIDER_BASE();
+  posy = MENU_START_Y + MENU_DY * 3 + MENU_SLIDER_YPLUS;
+  onchgsetoption = "kNeckForwardMaximum";
+  // 10 positions, stored by the engine as index / 10.
+  userFloat[0] = 10;
+};
+
+instance MENUITEM_CAMERA_FORWARD(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy = MENU_START_Y + MENU_DY * 4;
+  text[0] = Str_GetLocalizedString(
+    "Смещение камеры вперёд",
+    "Camera forward offset",
+    "Kameraversatz nach vorn",
+    "Przesunięcie kamery do przodu"
+  );
+};
+
+instance MENUITEM_CAMERA_FORWARD_SLIDER(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_SLIDER_BASE();
+  posy = MENU_START_Y + MENU_DY * 4 + MENU_SLIDER_YPLUS;
+  onchgsetoption = "kCameraForwardOffset";
+  // 6 positions, stored by the engine as index / 6.
+  userFloat[0] = 6;
+};
+
+instance MENUITEM_FOV(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy = MENU_START_Y + MENU_DY * 5;
+  text[0] = Str_GetLocalizedString(
+    "Горизонтальный FOV",
+    "Horizontal FOV",
+    "Horizontaler FOV",
+    "Poziomy FOV"
+  );
+};
+
+instance MENUITEM_FOV_SLIDER(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_SLIDER_BASE();
+  posy = MENU_START_Y + MENU_DY * 5 + MENU_SLIDER_YPLUS;
+  onchgsetoption = "kHorizontalFovDegrees";
+  // 9 positions, stored by the engine as index / 9.
+  userFloat[0] = 9;
+};
+
+instance MENUITEM_NEAR_CLIP(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy = MENU_START_Y + MENU_DY * 6;
+  text[0] = Str_GetLocalizedString(
+    "Ближняя плоскость отсечения",
+    "Near clip plane",
+    "Nahe Clipping-Ebene",
+    "Bliska płaszczyzna obcięcia"
+  );
+};
+
+instance MENUITEM_NEAR_CLIP_SLIDER(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_SLIDER_BASE();
+  posy = MENU_START_Y + MENU_DY * 6 + MENU_SLIDER_YPLUS;
+  onchgsetoption = "kNearClipZ";
+  // 10 positions, stored by the engine as index / 10.
+  userFloat[0] = 10;
 };

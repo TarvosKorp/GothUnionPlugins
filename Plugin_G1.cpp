@@ -11,6 +11,7 @@
 // Head attachments (helmet, jaws, anything under the head) are hidden the same
 // way.
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -36,16 +37,26 @@ static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
 
+// Menu options (section zFirtsPerson of Gothic.ini), see Plugin.d.
+// The plugin is enabled right after start; the option switches the mode.
+static bool g_pluginEnabled = true;
+
 // Camera offsets, as in Plugin_G1_other.cpp. The height is applied on top of
 // the smoothed head offset; the forward offset is along the horizontal view.
-static const float kCameraHeightOffset = 11.0f;
-static const float kCameraForwardOffset = 4.0f;
+static float g_cameraHeightOffset = 11.0f;
+static float g_cameraForwardOffset = 3.0f;
+static float g_horizontalFovDegrees = 120.0f;
+
+// Near clip plane. Applied only after the option is stored in Gothic.ini;
+// until then the engine value is kept.
+static float g_nearClipZ = 5.0f;
+static bool g_nearClipEnabled = false;
 
 // Neck compensation: while looking down between the start and full pitch, the
 // camera moves forward by up to kNeckForwardMaximum (smoothstep).
 static const float kNeckForwardStartPitch = 15.0f;
 static const float kNeckForwardFullPitch = 75.0f;
-static const float kNeckForwardMaximum = 15.0f;
+static float g_neckForwardMaximum = 15.0f;
 
 // Position smoothing: the head offset relative to the player is low-passed, so
 // the camera does not follow every animation jitter of the head.
@@ -61,14 +72,13 @@ static const float kYawSmoothing = 0.45f;
 
 // How much of the BIP01 root bone yaw is used, by player state (1 = full bone,
 // 0 = body facing only). Changes are blended over time, not switched.
-static const float kYawInfluenceMobsi = 1.0f;      // Mobsi interactions
-static const float kYawInfluenceMovement = 0.2f;   // normal movement
-static const float kYawInfluenceCombat = 0.0f;     // melee and ranged combat
+static const float kYawInfluenceMobsi = 1.0f;
+static const float kYawInfluenceMovement = 0.2f;
+static const float kYawInfluenceCombat = 0.0f;
 static const float kYawInfluenceSmoothing = 0.05f; // per-frame blend of the weight
 
-// Horizontal FOV in first-person. Plugin_G1_other.cpp uses 120; this plugin
-// uses 110. Vertical FOV follows from the viewport aspect.
-static const float kHorizontalFovDegrees = 110.0f;
+// Horizontal FOV in first-person is set from the menu (default 120). Vertical
+// FOV follows from the viewport aspect.
 static const float kFovToleranceDegrees = 0.01f;
 static const float kPiValue = 3.14159265358979f;
 
@@ -97,6 +107,38 @@ static float ComputeNeckFactor() {
 // Field of view. The engine can overwrite it, so it is reapplied every frame
 // while the head camera is active and the original value is restored after.
 // ---------------------------------------------------------------------------
+// Near clip plane. Restored when the head camera is released.
+struct NearClipState {
+    Gothic_I_Classic::zCCamera* camera = nullptr;
+    float original = 0.0f;
+};
+static NearClipState g_nearClip;
+
+static void RestoreNearClip() {
+    if (g_nearClip.camera && Gothic_I_Classic::ogame &&
+        Gothic_I_Classic::ogame->camera == g_nearClip.camera)
+        g_nearClip.camera->SetNearClipZ(g_nearClip.original);
+    g_nearClip = NearClipState();
+}
+
+static void UpdateNearClip(bool apply) {
+    if (!apply || !g_nearClipEnabled) {
+        RestoreNearClip();
+        return;
+    }
+    Gothic_I_Classic::zCCamera* camera =
+        Gothic_I_Classic::ogame ? Gothic_I_Classic::ogame->camera : nullptr;
+    if (!camera)
+        return;
+    if (g_nearClip.camera != camera) {
+        RestoreNearClip();
+        g_nearClip.original = camera->nearClipZ;
+        g_nearClip.camera = camera;
+    }
+    if (camera->nearClipZ != g_nearClipZ)
+        camera->SetNearClipZ(g_nearClipZ);
+}
+
 struct FovState {
     Gothic_I_Classic::zCCamera* camera = nullptr;
     float originalH = 0.0f;
@@ -137,7 +179,7 @@ static void UpdateFov(bool apply) {
     const float width = camera->vpData.xdimFloat;
     const float height = camera->vpData.ydimFloat;
     const float aspect = (width > 0.0f && height > 0.0f) ? width / height : 4.0f / 3.0f;
-    const float targetH = kHorizontalFovDegrees;
+    const float targetH = g_horizontalFovDegrees;
     const float targetV = 2.0f *
         std::atan(std::tan(targetH * 0.5f * kPiValue / 180.0f) / aspect) *
         180.0f / kPiValue;
@@ -257,6 +299,7 @@ static void HideHeadAttachments(Gothic_I_Classic::zCModel* model) {
 
 static void ResetHeadState() {
     RestoreFov();
+    RestoreNearClip();
     RestoreHiddenAttachments();
     ReleaseSavedHeadVisual();
     g_head = HeadState();
@@ -441,7 +484,7 @@ static Gothic_I_Classic::zVEC3 ComputeCameraBasePosition(
     g_position.previousHeadPosition = headPos;
 
     return playerPos + g_position.smoothedHeadOffset +
-        Gothic_I_Classic::zVEC3(0.0f, kCameraHeightOffset, 0.0f);
+        Gothic_I_Classic::zVEC3(0.0f, g_cameraHeightOffset, 0.0f);
 }
 
 static void ApplyHeadCamera(
@@ -454,6 +497,7 @@ static void ApplyHeadCamera(
     UpdateHeadVisibility(bind, npc);
     UpdateBodyAlpha(bind, npc);
     UpdateFov(bind);
+    UpdateNearClip(bind);
     if (!bind || !g_head.node) {
         g_yawValid = false;
         g_position.valid = false;
@@ -567,7 +611,7 @@ static void ApplyHeadCamera(
 
     // Position: smoothed base plus a forward push that grows when looking down.
     const float forwardDistance =
-        kCameraForwardOffset + kNeckForwardMaximum * ComputeNeckFactor();
+        g_cameraForwardOffset + g_neckForwardMaximum * ComputeNeckFactor();
     const Gothic_I_Classic::zVEC3 basePos = ComputeCameraBasePosition(npc, headPos);
     const Gothic_I_Classic::zVEC3 eyePos =
         basePos + forward * Gothic_I_Classic::zVEC3(forwardDistance);
@@ -629,9 +673,93 @@ static void SetNativeFirstPerson(bool enabled) {
     g_nativeFirstPersonActive = enabled;
 }
 
+// Slider options. The engine stores a slider position as index / count (0..1)
+// and the plugin maps the index to minimum + index * step.
+struct SliderSpec {
+    float minimum;
+    float step;
+    int count;
+    int defaultIndex;
+};
+static const SliderSpec kHeightSpec = { 8.0f, 1.0f, 7, 3 };      // 8..14, default 11
+static const SliderSpec kNeckSpec = { 11.0f, 1.0f, 10, 4 };       // 11..20, default 15
+static const SliderSpec kForwardSpec = { 1.0f, 1.0f, 6, 2 };      // 1..6, default 3
+static const SliderSpec kFovSpec = { 100.0f, 5.0f, 9, 4 };        // 100..140, default 120
+static const SliderSpec kNearSpec = { 1.0f, 1.0f, 10, 4 };        // 1..10, default 5
+
+static float SliderValue(float normalized, const SliderSpec& spec) {
+    int index = (int)(normalized * (float)spec.count + 0.5f);
+    if (index < 0) index = 0;
+    if (index > spec.count - 1) index = spec.count - 1;
+    return spec.minimum + (float)index * spec.step;
+}
+
+static float SliderFromEntry(Gothic_I_Classic::zCOptionEntry& entry) {
+    return (float)std::atof(entry.varValueTemp.ToChar());
+}
+
+static float LoadSlider(const char* key, const SliderSpec& spec) {
+    const float stored = Gothic_I_Classic::zoptions->ReadReal(
+        "zFirtsPerson", key,
+        (float)spec.defaultIndex / (float)spec.count);
+    return SliderValue(stored, spec);
+}
+
+int Change_Enabled(Gothic_I_Classic::zCOptionEntry& entry) {
+    g_pluginEnabled = entry.varValueTemp.ToInt32() != 0;
+    return 0;
+}
+
+int Change_CameraHeightOffset(Gothic_I_Classic::zCOptionEntry& entry) {
+    g_cameraHeightOffset = SliderValue(SliderFromEntry(entry), kHeightSpec);
+    return 0;
+}
+
+int Change_NeckForwardMaximum(Gothic_I_Classic::zCOptionEntry& entry) {
+    g_neckForwardMaximum = SliderValue(SliderFromEntry(entry), kNeckSpec);
+    return 0;
+}
+
+int Change_CameraForwardOffset(Gothic_I_Classic::zCOptionEntry& entry) {
+    g_cameraForwardOffset = SliderValue(SliderFromEntry(entry), kForwardSpec);
+    return 0;
+}
+
+int Change_HorizontalFovDegrees(Gothic_I_Classic::zCOptionEntry& entry) {
+    g_horizontalFovDegrees = SliderValue(SliderFromEntry(entry), kFovSpec);
+    return 0;
+}
+
+int Change_NearClipZ(Gothic_I_Classic::zCOptionEntry& entry) {
+    g_nearClipZ = SliderValue(SliderFromEntry(entry), kNearSpec);
+    g_nearClipEnabled = true;
+    return 0;
+}
+
 void Game_Entry() {}
 void Game_Init() {
     g_nativeFirstPersonActive = false;
+
+    Gothic_I_Classic::zCOption* options = Gothic_I_Classic::zoptions;
+    if (!options)
+        return;
+
+    options->InsertChangeHandler("zFirtsPerson", "Enabled", Change_Enabled);
+    options->InsertChangeHandler("zFirtsPerson", "kCameraHeightOffset", Change_CameraHeightOffset);
+    options->InsertChangeHandler("zFirtsPerson", "kNeckForwardMaximum", Change_NeckForwardMaximum);
+    options->InsertChangeHandler("zFirtsPerson", "kCameraForwardOffset", Change_CameraForwardOffset);
+    options->InsertChangeHandler("zFirtsPerson", "kHorizontalFovDegrees", Change_HorizontalFovDegrees);
+    options->InsertChangeHandler("zFirtsPerson", "kNearClipZ", Change_NearClipZ);
+
+    g_pluginEnabled = options->ReadInt("zFirtsPerson", "Enabled", 1) != 0;
+    g_cameraHeightOffset = LoadSlider("kCameraHeightOffset", kHeightSpec);
+    g_neckForwardMaximum = LoadSlider("kNeckForwardMaximum", kNeckSpec);
+    g_cameraForwardOffset = LoadSlider("kCameraForwardOffset", kForwardSpec);
+    g_horizontalFovDegrees = LoadSlider("kHorizontalFovDegrees", kFovSpec);
+
+    g_nearClipEnabled = options->EntryExists("zFirtsPerson", "kNearClipZ") != 0;
+    if (g_nearClipEnabled)
+        g_nearClipZ = LoadSlider("kNearClipZ", kNearSpec);
 }
 void Game_Exit() {
     if (g_nativeFirstPersonActive)
@@ -642,10 +770,9 @@ void Game_PreLoop() {}
 void Game_Loop() {
     InstallDoAIHook();
 
-    if (!Gothic_I_Classic::zinput) return;
-    if (!Gothic_I_Classic::zinput->KeyToggled(KEY_HOME)) return;
-
-    SetNativeFirstPerson(!g_nativeFirstPersonActive);
+    // The mode follows the menu option; it is applied as soon as the camera exists.
+    if (g_pluginEnabled != g_nativeFirstPersonActive)
+        SetNativeFirstPerson(g_pluginEnabled);
 }
 void Game_PostLoop() {}
 void Game_MenuLoop() {}
