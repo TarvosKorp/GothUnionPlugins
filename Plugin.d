@@ -124,10 +124,10 @@ instance MENUITEM_TRAINER_MAX(C_MENU_ITEM)
   C_MENU_ITEM_TEXT_BASE();
   posy += MENU_DY * 3;
   text[0] = Str_GetLocalizedString(
-    "Предел учителя по реальному значению",
-    "Trainer limit uses trained value",
-    "Lehrerlimit nach gelerntem Wert",
-    "Limit nauczyciela wg wartości nauki"
+    "Предел учителя по эффективному значению",
+    "Trainer limit uses effective value",
+    "Lehrerlimit nach effektivem Wert",
+    "Limit nauczyciela wg wartości efektywnej"
   );
 };
 
