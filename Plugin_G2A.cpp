@@ -60,18 +60,14 @@ static int __cdecl UnBonusTrainConsoleEval(zSTRING const& command, zSTRING& mess
             message = "BIT: player is not available";
             return 1;
         }
-        message.Sprintf(
-            "Str: %d / %d   Dex: %d / %d   Mana: %d / %d\n"
-            "1H: %d%% / %d%%   2H: %d%% / %d%%\n"
-            "Bow: %d%% / %d%%   Crossbow: %d%% / %d%%",
-            hero->aiscriptvars[81], hero->attribute[NPC_ATR_STRENGTH],
-            hero->aiscriptvars[82], hero->attribute[NPC_ATR_DEXTERITY],
-            hero->aiscriptvars[83], hero->attribute[NPC_ATR_MANAMAX],
-            hero->aiscriptvars[84], hero->hitChance[NPC_HITCHANCE_1H],
-            hero->aiscriptvars[85], hero->hitChance[NPC_HITCHANCE_2H],
-            hero->aiscriptvars[86], hero->hitChance[NPC_HITCHANCE_BOW],
-            hero->aiscriptvars[87], hero->hitChance[NPC_HITCHANCE_CROSSBOW]
-        );
+        message =
+            zSTRING("Str: ") + zSTRING(hero->aiscriptvars[81]) + " / " + zSTRING(hero->attribute[NPC_ATR_STRENGTH]) +
+            "   Dex: " + zSTRING(hero->aiscriptvars[82]) + " / " + zSTRING(hero->attribute[NPC_ATR_DEXTERITY]) +
+            "   Mana: " + zSTRING(hero->aiscriptvars[83]) + " / " + zSTRING(hero->attribute[NPC_ATR_MANAMAX]) +
+            "\n1H: " + zSTRING(hero->aiscriptvars[84]) + "% / " + zSTRING(hero->hitChance[NPC_HITCHANCE_1H]) +
+            "   2H: " + zSTRING(hero->aiscriptvars[85]) + "% / " + zSTRING(hero->hitChance[NPC_HITCHANCE_2H]) +
+            "\nBow: " + zSTRING(hero->aiscriptvars[86]) + "% / " + zSTRING(hero->hitChance[NPC_HITCHANCE_BOW]) +
+            "   Crossbow: " + zSTRING(hero->aiscriptvars[87]) + "% / " + zSTRING(hero->hitChance[NPC_HITCHANCE_CROSSBOW]);
         return 1;
     }
 
@@ -90,27 +86,27 @@ static int __cdecl UnBonusTrainConsoleEval(zSTRING const& command, zSTRING& mess
         }
         if (_stricmp(field, "str") == 0) {
             hero->aiscriptvars[81] = value;
-            message.Sprintf("Trained strength set to %d", value);
+            message = zSTRING("Trained strength set to ") + zSTRING(value);
         } else if (_stricmp(field, "dex") == 0) {
             hero->aiscriptvars[82] = value;
-            message.Sprintf("Trained dexterity set to %d", value);
+            message = zSTRING("Trained dexterity set to ") + zSTRING(value);
         } else if (_stricmp(field, "mana") == 0) {
             hero->aiscriptvars[83] = value;
-            message.Sprintf("Trained max mana set to %d", value);
+            message = zSTRING("Trained max mana set to ") + zSTRING(value);
         } else if (_stricmp(field, "1h") == 0) {
             hero->aiscriptvars[84] = value;
-            message.Sprintf("Trained one-handed set to %d", value);
+            message = zSTRING("Trained one-handed set to ") + zSTRING(value);
         } else if (_stricmp(field, "2h") == 0) {
             hero->aiscriptvars[85] = value;
-            message.Sprintf("Trained two-handed set to %d", value);
+            message = zSTRING("Trained two-handed set to ") + zSTRING(value);
         } else if (_stricmp(field, "bow") == 0) {
             hero->aiscriptvars[86] = value;
-            message.Sprintf("Trained bow set to %d", value);
+            message = zSTRING("Trained bow set to ") + zSTRING(value);
         } else if (_stricmp(field, "xbow") == 0) {
             hero->aiscriptvars[87] = value;
-            message.Sprintf("Trained crossbow set to %d", value);
+            message = zSTRING("Trained crossbow set to ") + zSTRING(value);
         } else {
-            message.Sprintf("Unknown attribute or talent: %s", field);
+            message = zSTRING("Unknown attribute or talent: ") + field;
         }
         return 1;
     }
@@ -139,11 +135,11 @@ static void UpdateCharacterMenu() {
     if (!hero) return;
 
     zSTRING text;
-    text.Sprintf("%3d %3d", hero->aiscriptvars[81], hero->attribute[NPC_ATR_STRENGTH]);
+    text = zSTRING(hero->aiscriptvars[81]) + " " + zSTRING(hero->attribute[NPC_ATR_STRENGTH]);
     SetStatusMenuText("MENU_ITEM_ATTRIBUTE_1", text);
-    text.Sprintf("%3d %3d", hero->aiscriptvars[82], hero->attribute[NPC_ATR_DEXTERITY]);
+    text = zSTRING(hero->aiscriptvars[82]) + " " + zSTRING(hero->attribute[NPC_ATR_DEXTERITY]);
     SetStatusMenuText("MENU_ITEM_ATTRIBUTE_2", text);
-    text.Sprintf("%3d %3d", hero->aiscriptvars[83], hero->attribute[NPC_ATR_MANAMAX]);
+    text = zSTRING(hero->aiscriptvars[83]) + " " + zSTRING(hero->attribute[NPC_ATR_MANAMAX]);
     SetStatusMenuText("MENU_ITEM_ATTRIBUTE_3", text);
 
     const int t1 = hero->aiscriptvars[84] < 10 ? 10 : hero->aiscriptvars[84];
@@ -151,13 +147,13 @@ static void UpdateCharacterMenu() {
     const int tb = hero->aiscriptvars[86] < 10 ? 10 : hero->aiscriptvars[86];
     const int tx = hero->aiscriptvars[87] < 10 ? 10 : hero->aiscriptvars[87];
 
-    text.Sprintf("%d%%/%d%%", t1, hero->hitChance[NPC_HITCHANCE_1H]);
+    text = zSTRING(t1) + "%/" + zSTRING(hero->hitChance[NPC_HITCHANCE_1H]) + "%";
     SetStatusMenuText("MENU_ITEM_TALENT_1", text);
-    text.Sprintf("%d%%/%d%%", t2, hero->hitChance[NPC_HITCHANCE_2H]);
+    text = zSTRING(t2) + "%/" + zSTRING(hero->hitChance[NPC_HITCHANCE_2H]) + "%";
     SetStatusMenuText("MENU_ITEM_TALENT_2", text);
-    text.Sprintf("%d%%/%d%%", tb, hero->hitChance[NPC_HITCHANCE_BOW]);
+    text = zSTRING(tb) + "%/" + zSTRING(hero->hitChance[NPC_HITCHANCE_BOW]) + "%";
     SetStatusMenuText("MENU_ITEM_TALENT_3", text);
-    text.Sprintf("%d%%/%d%%", tx, hero->hitChance[NPC_HITCHANCE_CROSSBOW]);
+    text = zSTRING(tx) + "%/" + zSTRING(hero->hitChance[NPC_HITCHANCE_CROSSBOW]) + "%";
     SetStatusMenuText("MENU_ITEM_TALENT_4", text);
 }
 
