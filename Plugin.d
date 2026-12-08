@@ -2,10 +2,10 @@ META
 {
   Parser = Menu;
   After = zUnionMenu.d;
-  Namespace = zSamplePlugin
+  Namespace = zUnBonusTrain
 };
 
-const string SECTION = "zSamplePlugin";
+const string SECTION = "zUnBonusTrain";
 
 const int MENU_TEXT_X       = 450;
 const int MENU_TEXT_DX      = 8000;
@@ -20,18 +20,18 @@ const int MENU_DY           = 550;
 
 instance MENUITEM_UNION_AUTO_ALTERNATIVE_MENU(C_MENU_ITEM_UNION_DEF)
 {
-  text[0]          = "zSamplePlugin";
-  text[1]          = "Configure zSamplePlugin settings";
+  text[0]          = "zUnBonusTrain";
+  text[1]          = "Configure zUnBonusTrain settings";
   onselaction[0]   = SEL_ACTION_STARTMENU;
-  onselaction_s[0] = "zSamplePlugin:MENU_SAMPLEPLUGIN_SETTINGS";
+  onselaction_s[0] = "zUnBonusTrain:MENU_SAMPLEPLUGIN_SETTINGS";
 };
 
 instance MENU_SAMPLEPLUGIN_SETTINGS(C_MENU_DEF)
 {
   backpic   = MENU_BACK_PIC;
-  items[0]  = "zSamplePlugin:MENUITEM_HEADLINE";
-  items[1]  = "zSamplePlugin:MENUITEM_ENABLED";
-  items[2]  = "zSamplePlugin:MENUITEM_ENABLED_CHOICE";
+  items[0]  = "zUnBonusTrain:MENUITEM_HEADLINE";
+  items[1]  = "zUnBonusTrain:MENUITEM_ENABLED";
+  items[2]  = "zUnBonusTrain:MENUITEM_ENABLED_CHOICE";
   items[3]  = "UNION_MENUITEM_BACK";
   flags     = flags | MENU_SHOW_INFO;
 };
@@ -45,10 +45,10 @@ instance MENUITEM_HEADLINE(C_MENU_ITEM_DEF)
   flags   = flags & ~IT_SELECTABLE;
   flags   = flags | IT_TXT_CENTER;
   text[0] = Str_GetLocalizedString(
-    "zSamplePlugin - Настройки",
-    "zSamplePlugin - Settings",
-    "zSamplePlugin - Einstellungen",
-    "zSamplePlugin - Ustawienia"
+    "zUnBonusTrain - Настройки",
+    "zUnBonusTrain - Settings",
+    "zUnBonusTrain - Einstellungen",
+    "zUnBonusTrain - Ustawienia"
   );
 };
 

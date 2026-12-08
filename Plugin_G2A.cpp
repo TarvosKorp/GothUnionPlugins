@@ -1,21 +1,21 @@
-// zSamplePlugin — minimal Union SDK plugin template.
+// zUnBonusTrain — minimal Union SDK plugin template.
 // Add plugin-specific headers, state, hooks and logic as needed.
 
 namespace GOTHIC_ENGINE {
 
-static bool g_samplePluginEnabled = true;
+static bool g_unBonusTrainEnabled = true;
 
 void Game_Entry() {}
 
-int Change_SamplePluginEnabled(zCOptionEntry& entry) {
-    g_samplePluginEnabled = entry.varValueTemp.ToInt32() != 0;
+int Change_UnBonusTrainEnabled(zCOptionEntry& entry) {
+    g_unBonusTrainEnabled = entry.varValueTemp.ToInt32() != 0;
     return 0;
 }
 
 void Game_Init() {
     if (!zoptions) return;
-    zoptions->InsertChangeHandler("zSamplePlugin", "Enabled", Change_SamplePluginEnabled);
-    g_samplePluginEnabled = zoptions->ReadInt("zSamplePlugin", "Enabled", 1) != 0;
+    zoptions->InsertChangeHandler("zUnBonusTrain", "Enabled", Change_UnBonusTrainEnabled);
+    g_unBonusTrainEnabled = zoptions->ReadInt("zUnBonusTrain", "Enabled", 1) != 0;
 }
 void Game_Exit() {}
 

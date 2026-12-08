@@ -25,10 +25,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path Bin, PDB | Out-Null
           $variants = @(
-            @{ cfg = 'G1 MT Release';  dll = 'zSamplePluginG1' },
-            @{ cfg = 'G1A MT Release'; dll = 'zSamplePluginG1A' },
-            @{ cfg = 'G2 MT Release';  dll = 'zSamplePluginG2' },
-            @{ cfg = 'G2A MT Release'; dll = 'zSamplePluginG2A' }
+            @{ cfg = 'G1 MT Release';  dll = 'zUnBonusTrainG1' },
+            @{ cfg = 'G1A MT Release'; dll = 'zUnBonusTrainG1A' },
+            @{ cfg = 'G2 MT Release';  dll = 'zUnBonusTrainG2' },
+            @{ cfg = 'G2A MT Release'; dll = 'zUnBonusTrainG2A' }
           )
           foreach ($v in $variants) {
             msbuild GothPlugin.vcxproj /m `
@@ -39,16 +39,16 @@ jobs:
               "/p:SolutionDir=$($PWD.Path)\"
           }
 
-      - name: Include zSamplePlugin Union menu configuration
+      - name: Include zUnBonusTrain Union menu configuration
         shell: pwsh
         run: |
-          Copy-Item -Force 'Plugin.d' 'Bin/zSamplePlagin.d'
+          Copy-Item -Force 'Plugin.d' 'Bin/zUnBonusTrain.d'
 
       - name: Upload DLLs (one archive)
         uses: actions/upload-artifact@v4
         with:
-          name: zSamplePlugin-all-dlls
+          name: zUnBonusTrain-all-dlls
           path: |
             Bin/*.dll
-            Bin/zSamplePlagin.d
+            Bin/zUnBonusTrain.d
           if-no-files-found: error

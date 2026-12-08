@@ -28,19 +28,19 @@ jobs:
             "/p:Configuration=MP x4 MT Release" `
             /p:Platform=Win32 `
             /p:PlatformToolset=v143 `
-            "/p:TargetName=zSamplePlugin" `
+            "/p:TargetName=zUnBonusTrain" `
             "/p:SolutionDir=$($PWD.Path)\"
 
-      - name: Include zSamplePlugin Union menu configuration
+      - name: Include zUnBonusTrain Union menu configuration
         shell: pwsh
         run: |
-          Copy-Item -Force 'Plugin.d' 'Bin/zSamplePlagin.d'
+          Copy-Item -Force 'Plugin.d' 'Bin/zUnBonusTrain.d'
 
       - name: Upload DLL
         uses: actions/upload-artifact@v4
         with:
-          name: zSamplePlugin-M4-dll
+          name: zUnBonusTrain-M4-dll
           path: |
             Bin/*.dll
-            Bin/zSamplePlagin.d
+            Bin/zUnBonusTrain.d
           if-no-files-found: error
