@@ -58,36 +58,19 @@ static const float kNeckForwardStartPitch = 15.0f;
 static const float kNeckForwardFullPitch = 75.0f;
 static float g_neckForwardMaximum = 15.0f;
 
-// Position smoothing: the head offset relative to the player is low-passed by a
-// first order filter with one time constant, so the camera never repeats a
-// single animation frame of the head.
-//
-// The filter must reach the head fully: an amplitude cap (the former 0.18 of
-// the displacement) leaves the eye permanently short of the head and shows up
-// as the camera creeping up for many seconds after a roll or after standing up
-// from a bed. Only the *rate* may be damped, never the amplitude.
-// kCameraFollowTime is long on purpose: it is the inertia of the engine's own
-// movement tracker, which is why the native first person camera has no jolt
-// during a roll or while lying down.
-static const float kCameraFollowTime = 0.30f;         // seconds
-static const float kTeleportSnapDistance = 50.0f;
+// The head offset is not filtered at all. The jolts are not produced by this
+// camera: they are produced by the engine's lead-in (veloTrans / veloRot),
+// see FinishCameraLeadIn. Damping the motion here only hid them.
 static const float kMillisecondsToSeconds = 0.001f;
 
 // Frame time is clamped by the same bound the engine uses for its own
 // interpolation, so a hitch or a debug pause cannot bend the damping curve.
 static const float kMaximumFrameTime = 0.05f;         // seconds
 
-// Damping time of the horizontal yaw direction, in seconds. Slow enough to
-// absorb the root bone spinning through a roll, fast enough to follow a turn.
-static const float kYawTime = 0.120f;
-
-// Hard limit on how fast the view may rotate, in degrees per second. Damping
-// alone is not enough: a filtered step is still a step, only smaller, and the
-// root bone yaw jumps by tens of degrees in a single frame during a roll or
-// while lying down (100% of it is used in mobsi). With a rate limit the worst
-// case is a fast but continuous sweep - the camera cannot snap.
-static const float kMaximumYawRate = 180.0f;
-static const float kDegreesToRadians = 0.0174532925199433f;
+// Damping time of the horizontal yaw direction, in seconds. Kept short: the
+// view must respond immediately, the jolts are fixed at the source (see the
+// lead-in handling) and not by filtering the angle.
+static const float kYawTime = 0.030f;
 
 // How much of the BIP01 root bone yaw is used, by player state (1 = full bone,
 // 0 = body facing only). Changes are blended over time (seconds), not switched.
@@ -522,14 +505,12 @@ static bool g_yawValid = false;
 static float g_yawX = 0.0f;
 static float g_yawZ = 0.0f;
 static float g_yawInfluence = kYawInfluenceMovement;
-// Yaw that was actually written into the camera last frame (rate limiter).
-static float g_yawAppliedX = 1.0f;
-static float g_yawAppliedZ = 0.0f;
-
 // Previous camera sample, for the per-frame movement readout of the overlay.
 static bool g_diagValid = false;
 static Gothic_II_Addon::zVEC3 g_diagPrevPos;
 static Gothic_II_Addon::zVEC3 g_diagPrevAt;
+static Gothic_II_Addon::zVEC3 g_diagPrevEnginePos;
+static Gothic_II_Addon::zVEC3 g_diagPrevEngineAt;
 
 static float YawInfluenceTarget(Gothic_II_Addon::oCNpc* npc) {
     if (npc->interactMob)
@@ -539,17 +520,7 @@ static float YawInfluenceTarget(Gothic_II_Addon::oCNpc* npc) {
     return kYawInfluenceMovement;
 }
 
-// Low-pass state of the head offset relative to the player position.
-struct PositionState {
-    bool valid = false;
-    Gothic_II_Addon::zVEC3 smoothedHeadOffset;
-    Gothic_II_Addon::zVEC3 previousPlayerPosition;
-    Gothic_II_Addon::zVEC3 previousHeadPosition;
-};
-static PositionState g_position;
-
-// Frame time used by the position filter, in seconds. 0 means "no valid
-// sample" (the filter must snap).
+// Frame time of the current frame, in seconds. 0 means "no valid sample".
 static float PositionDeltaTime() {
     if (Gothic_II_Addon::ztimer == nullptr)
         return 0.0f;
@@ -560,47 +531,55 @@ static float PositionDeltaTime() {
     return seconds < kMaximumFrameTime ? seconds : kMaximumFrameTime;
 }
 
-// Returns the camera base position: the player position, the smoothed head
-// offset and the height offset. Snaps on the first frame, after a teleport
-// and when no valid frame time is available.
+// Angle between two directions, in degrees.
+static float AngleBetweenDegrees(
+    const Gothic_II_Addon::zVEC3& a,
+    const Gothic_II_Addon::zVEC3& b)
+{
+    float cosine = a.Dot(b);
+    if (cosine > 1.0f)
+        cosine = 1.0f;
+    if (cosine < -1.0f)
+        cosine = -1.0f;
+    return std::acos(cosine) * (180.0f / kPiValue);
+}
+
+// Returns the camera base position: the head, lifted by the configured height
+// offset. The head offset is used as is - damping it here buys smoothness at
+// the price of a lagging, heavy camera and never removed the jolts, which come
+// from the engine's lead-in (see FinishCameraLeadIn).
 static Gothic_II_Addon::zVEC3 ComputeCameraBasePosition(
-    Gothic_II_Addon::oCNpc* npc,
     const Gothic_II_Addon::zVEC3& headPos)
 {
-    const Gothic_II_Addon::zVEC3 playerPos = npc->GetPositionWorld();
-    const Gothic_II_Addon::zVEC3 headOffset = headPos - playerPos;
-    const float deltaTime = PositionDeltaTime();
+    return headPos + Gothic_II_Addon::zVEC3(0.0f, g_cameraHeightOffset, 0.0f);
+}
 
-    bool snap = !g_position.valid || deltaTime <= 0.0f;
-    if (!snap) {
-        const float playerTravel =
-            playerPos.Distance(g_position.previousPlayerPosition);
-        const float headTravel =
-            headPos.Distance(g_position.previousHeadPosition);
-        snap = playerTravel > kTeleportSnapDistance ||
-            headTravel > kTeleportSnapDistance;
-    }
+// ---------------------------------------------------------------------------
+// Camera lead-in
+// ---------------------------------------------------------------------------
+// zCAICamera::AI_FirstPerson switches the camera to CAMMODFIRSTPERSON, whose
+// scripted Caminst parameters move the camVob towards its target with
+// veloTrans / veloRot - a fraction of the remaining distance per frame, so the
+// engine's camera glides instead of snapping after a mode change.
+//
+// That glide is exactly what the plugin does not want: our camVob is driven by
+// the head bone every frame, so a lead-in on top of it is pure lag (slow start
+// after mobsi, dialog, landing) and it re-plays every pop of the bone. The
+// camera must jump straight to the head on the frame it is bound.
+//
+// The engine itself finishes the lead-in in one update when the velocity is
+// large enough, and stops applying it afterwards - which is precisely the
+// difference between 87bc573 (rates set once, before the binding, left in
+// place: the engine keeps re-applying them) and d5fce22 (nothing to apply).
+// So the rate is raised every frame while bound: the lead-in retires itself.
+static const float kFinishLeadInVelocity = 10000.0f;
 
-    if (snap) {
-        g_position.smoothedHeadOffset = headOffset;
-    }
-    else {
-        // First order low-pass towards the real head, full amplitude.
-        const float alpha = 1.0f - std::exp(-deltaTime / kCameraFollowTime);
-        const Gothic_II_Addon::zVEC3 previous = g_position.smoothedHeadOffset;
-        g_position.smoothedHeadOffset =
-            previous + (headOffset - previous) * Gothic_II_Addon::zVEC3(alpha);
-    }
-
-    const Gothic_II_Addon::zVEC3 base = playerPos +
-        g_position.smoothedHeadOffset +
-        Gothic_II_Addon::zVEC3(0.0f, g_cameraHeightOffset, 0.0f);
-
-    g_position.valid = true;
-    g_position.previousPlayerPosition = playerPos;
-    g_position.previousHeadPosition = headPos;
-
-    return base;
+static void FinishCameraLeadIn(Gothic_II_Addon::zCAICamera* camera) {
+    const float maximum = kFinishLeadInVelocity;
+    if (camera->veloTrans < maximum)
+        camera->veloTrans = maximum;
+    if (camera->veloRot < maximum)
+        camera->veloRot = maximum;
 }
 
 static void ApplyHeadCamera(
@@ -616,10 +595,13 @@ static void ApplyHeadCamera(
     UpdateNearClip(bind);
     if (!bind || !g_head.node) {
         g_yawValid = false;
-        g_position.valid = false;
         g_diagValid = false;
         return;
     }
+
+    // Bound to the head: the engine has nothing left to lead the camera to.
+    // Do it before reading the camera, so this frame is not dragged along.
+    FinishCameraLeadIn(camera);
 
     UpdatePitchInput();
 
@@ -700,10 +682,6 @@ static void ApplyHeadCamera(
     if (!g_yawValid || deltaTime <= 0.0f) {
         g_yawX = forward[VX];
         g_yawZ = forward[VZ];
-        // A snap (first frame, teleport, load) must not be rate limited: the
-        // applied direction jumps to the new one together with the filter.
-        g_yawAppliedX = forward[VX];
-        g_yawAppliedZ = forward[VZ];
         g_yawValid = true;
     } else {
         const float yawAlpha = 1.0f - std::exp(-deltaTime / kYawTime);
@@ -717,35 +695,6 @@ static void ApplyHeadCamera(
     }
     forward = Gothic_II_Addon::zVEC3(
         g_yawX / smoothedLen, 0.0f, g_yawZ / smoothedLen);
-
-    // Hard rate limit on the view yaw. Applied to the direction that actually
-    // goes into the camera, so no filter state can leak a jump into the view:
-    // the camera turns towards the target along the shorter arc and never by
-    // more than kMaximumYawRate * dt in one frame.
-    if (deltaTime > 0.0f) {
-        const float dot =
-            g_yawAppliedX * forward[VX] + g_yawAppliedZ * forward[VZ];
-        float angle = std::acos(dot > 1.0f ? 1.0f : (dot < -1.0f ? -1.0f : dot));
-        const float maximum = kMaximumYawRate * kDegreesToRadians * deltaTime;
-        if (angle > maximum) {
-            // Rotate the applied direction towards the target, not a lerp:
-            // exact for any angle, including a half turn.
-            const float cross =
-                g_yawAppliedX * forward[VZ] - g_yawAppliedZ * forward[VX];
-            const float step = (cross >= 0.0f ? 1.0f : -1.0f) * maximum;
-            const float cosine = std::cos(step);
-            const float sine = std::sin(step);
-            const float nx = g_yawAppliedX * cosine - g_yawAppliedZ * sine;
-            const float nz = g_yawAppliedX * sine + g_yawAppliedZ * cosine;
-            const float nlen = std::sqrt(nx * nx + nz * nz);
-            if (nlen > 1e-6f) {
-                forward[VX] = nx / nlen;
-                forward[VZ] = nz / nlen;
-            }
-        }
-    }
-    g_yawAppliedX = forward[VX];
-    g_yawAppliedZ = forward[VZ];
 
     // Right: always right = up x forward (right-handed basis). The sign must
     // never be taken from the engine's right vector: during mobsi (bench, bed)
@@ -767,10 +716,10 @@ static void ApplyHeadCamera(
         cs,
         forward[VZ] * sn);
 
-    // Position: smoothed base plus a forward push that grows when looking down.
+    // Position: the head plus a forward push that grows when looking down.
     const float forwardDistance =
         g_cameraForwardOffset + g_neckForwardMaximum * ComputeNeckFactor();
-    const Gothic_II_Addon::zVEC3 basePos = ComputeCameraBasePosition(npc, headPos);
+    const Gothic_II_Addon::zVEC3 basePos = ComputeCameraBasePosition(headPos);
     const Gothic_II_Addon::zVEC3 eyePos =
         basePos + forward * Gothic_II_Addon::zVEC3(forwardDistance);
 
@@ -916,8 +865,8 @@ int Change_NearClipZ(Gothic_II_Addon::zCOptionEntry& entry) {
     return 0;
 }
 
-// On a new game / a load the movement state of the previous world is invalid:
-// the filters must snap instead of gliding from the old position and yaw.
+// On a new game / a load the state of the previous world is invalid: the yaw
+// filter must snap instead of gliding from the old direction.
 static void ResetLoadState() {
     g_nativeFirstPersonActive = false;
     ResetHeadState();
@@ -1027,6 +976,13 @@ static void RenderDiagnostics() {
             text += model->m_bDrawHandVisualsOnly ? "1" : "0";
         }
     }
+    // trafoView is written by the engine between our DoAI hook and the world
+    // render, so at this point it still holds the previous frame's matrix.
+    Gothic_II_Addon::zCCamera* zcamera =
+        game ? game->GetCamera() : nullptr;
+    const Gothic_II_Addon::zMAT4 viewMatrix =
+        zcamera ? zcamera->trafoView : Gothic_II_Addon::zMAT4();
+
     if (camVob) {
         const Gothic_II_Addon::zMAT4& trafo = camVob->trafoObjToWorld;
         const Gothic_II_Addon::zVEC3 right = trafo.GetRightVector();
@@ -1038,27 +994,46 @@ static void RenderDiagnostics() {
         text += " hd=";
         text += right.Cross(up).Dot(at);
 
-        // Per-frame movement of the camera, in units and in degrees. A jerk
-        // shows up here as a spike; the amplitudes separate a position jolt
-        // (dp) from an angular one (da).
-        float deltaPos = 0.0f;
-        float deltaAng = 0.0f;
+        // Two paths, one frame apart:
+        //   p = the camVob value we read at the start of this frame,
+        //   v = zCCamera::trafoView as the engine left it (see below).
+        // engine - plugin = exactly what the engine added on top of our own
+        // step. Non-zero while its lead-in is still running.
+        // The engine numbers read 0 if trafoView is not reachable here.
+        const Gothic_II_Addon::zVEC3 engineAt = viewMatrix.GetAtVector();
+        const Gothic_II_Addon::zVEC3 enginePos = viewMatrix.GetTranslation();
+        // dp / da: per-frame step of the camVob itself (jolts show as spikes).
+        // rp / ra: the same per frame step of the engine matrix.
+        // dv: how far the engine moved us away from the plugin's own step.
+        float dp = 0.0f, da = 0.0f, rp = 0.0f, ra = 0.0f, dv = 0.0f;
         if (g_diagValid) {
-            deltaPos = position.Distance(g_diagPrevPos);
-            float cosine = at.Dot(g_diagPrevAt);
-            if (cosine > 1.0f)
-                cosine = 1.0f;
-            if (cosine < -1.0f)
-                cosine = -1.0f;
-            deltaAng = std::acos(cosine) * (180.0f / kPiValue);
+            dp = position.Distance(g_diagPrevPos);
+            rp = enginePos.Distance(g_diagPrevEnginePos);
+            da = AngleBetweenDegrees(at, g_diagPrevAt);
+            ra = AngleBetweenDegrees(engineAt, g_diagPrevEngineAt);
+            const Gothic_II_Addon::zVEC3 pluginStep = position - g_diagPrevPos;
+            const Gothic_II_Addon::zVEC3 engineStep = enginePos - g_diagPrevEnginePos;
+            dv = (engineStep - pluginStep).Length();
         }
         g_diagPrevPos = position;
         g_diagPrevAt = at;
+        g_diagPrevEnginePos = enginePos;
+        g_diagPrevEngineAt = engineAt;
         g_diagValid = true;
         text += " dp=";
-        text += deltaPos;
+        text += dp;
         text += " da=";
-        text += deltaAng;
+        text += da;
+        text += " rp=";
+        text += rp;
+        text += " ra=";
+        text += ra;
+        text += " dv=";
+        text += dv;
+        text += " vt=";
+        text += camera ? camera->veloTrans : 0.0f;
+        text += " vr=";
+        text += camera ? camera->veloRot : 0.0f;
     }
     // The print window accumulates text: without the clear the line would be
     // drawn on top of itself every frame and become unreadable.
