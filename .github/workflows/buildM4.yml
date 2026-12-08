@@ -35,6 +35,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item -Force 'Plugin.d' 'Bin/zUnBonusTrain.d'
+          Copy-Item -Force 'Plugin_Game.d' 'Bin/zUnBonusTrain_Game.d'
 
       - name: Upload DLL
         uses: actions/upload-artifact@v4
@@ -43,4 +44,5 @@ jobs:
           path: |
             Bin/*.dll
             Bin/zUnBonusTrain.d
+            Bin/zUnBonusTrain_Game.d
           if-no-files-found: error
