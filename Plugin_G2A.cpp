@@ -961,7 +961,11 @@ static void RenderDiagnostics() {
     text += " hook=";
     text += g_worldRenderHook ? "1" : "0";
     text += " mode=";
-    text += camMode.IsEmpty() ? "-" : camMode.GetVector();
+    // zSTRING has ToChar(); GetVector() belongs to CStringA only.
+    if (camMode.IsEmpty())
+        text += "-";
+    else
+        text += camMode.ToChar();
     if (npc) {
         text += " show=";
         text += npc->showVisual ? "1" : "0";
