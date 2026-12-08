@@ -58,33 +58,36 @@ static const float kNeckForwardStartPitch = 15.0f;
 static const float kNeckForwardFullPitch = 75.0f;
 static float g_neckForwardMaximum = 15.0f;
 
-// Position smoothing: the head offset relative to the player is low-passed, so
-// the camera does not follow every animation jitter of the head.
-// kHeadPositionInfluence is a hard cap on how far an animated head movement
-// may shift the eye; kCameraFollowTime is the damping of that (capped)
-// movement. A short time constant is not enough on its own: without the cap
-// one frame of a bone pop (standing up from a bed, landing, a waypoint jump)
-// moves the eye several units at once, which reads as a jolt.
-static const float kHeadPositionInfluence = 0.18f;
-static const float kMaximumPositionLag = 2.0f;
+// Position smoothing: the head offset relative to the player is low-passed by a
+// first order filter with one time constant, so the camera never repeats a
+// single animation frame of the head.
+//
+// The filter must reach the head fully: an amplitude cap (the former 0.18 of
+// the displacement) leaves the eye permanently short of the head and shows up
+// as the camera creeping up for many seconds after a roll or after standing up
+// from a bed. Only the *rate* may be damped, never the amplitude.
+// kCameraFollowTime is long on purpose: it is the inertia of the engine's own
+// movement tracker, which is why the native first person camera has no jolt
+// during a roll or while lying down.
+static const float kCameraFollowTime = 0.30f;         // seconds
 static const float kTeleportSnapDistance = 50.0f;
 static const float kMillisecondsToSeconds = 0.001f;
 
-// Engine values of the frame time are clamped by the same bounds the engine
-// uses for its own interpolation, so a hitch or a debug pause cannot bend the
-// damping curve.
+// Frame time is clamped by the same bound the engine uses for its own
+// interpolation, so a hitch or a debug pause cannot bend the damping curve.
 static const float kMaximumFrameTime = 0.05f;         // seconds
-static const float kCameraFollowTime = 0.040f;        // seconds
 
-// Upper bound on how far the eye may move per second with respect to the
-// player (vertical included). Any procedural clamp (probe geometry) can move
-// the eye a lot in a single frame; a speed limit turns that into a short glide
-// instead of a jump. Horizontal movement of the player is not limited.
-static const float kMaximumEyeSpeed = 2400.0f;        // units per second
+// Damping time of the horizontal yaw direction, in seconds. Slow enough to
+// absorb the root bone spinning through a roll, fast enough to follow a turn.
+static const float kYawTime = 0.120f;
 
-// Damping time of the horizontal yaw direction, in seconds. At 60 fps the
-// exponential blend equals the former per-frame factor of 0.45.
-static const float kYawTime = 0.030f;
+// Hard limit on how fast the view may rotate, in degrees per second. Damping
+// alone is not enough: a filtered step is still a step, only smaller, and the
+// root bone yaw jumps by tens of degrees in a single frame during a roll or
+// while lying down (100% of it is used in mobsi). With a rate limit the worst
+// case is a fast but continuous sweep - the camera cannot snap.
+static const float kMaximumYawRate = 180.0f;
+static const float kDegreesToRadians = 0.0174532925199433f;
 
 // How much of the BIP01 root bone yaw is used, by player state (1 = full bone,
 // 0 = body facing only). Changes are blended over time (seconds), not switched.
@@ -407,16 +410,29 @@ struct BodyAlphaState {
     int savedShowVisual = 0;
     int savedAlphaEnabled = 0;
     float savedAlpha = 1.0f;
+    int savedModelVisible = 0;
+    int savedHandsOnly = 0;
 };
 static BodyAlphaState g_bodyAlpha;
 
 // Makes the player's body renderable. Cheap, called every frame.
+//
+// Two groups of flags exist and the body needs both: the vob level ones
+// (showVisual, visualAlpha) and the G2 model level ones - zCModel::isVisible
+// and m_bDrawHandVisualsOnly ("draw the hands only" is what the native first
+// person camera switches on). G1 has no hands-only flag, which is why the body
+// is never hidden there.
 static void ForceBodyVisible(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return;
     npc->showVisual = 1;
     npc->visualAlphaEnabled = 0;
     npc->visualAlpha = 1.0f;
+    Gothic_II_Addon::zCModel* model = npc->GetModel();
+    if (model) {
+        model->isVisible = 1;
+        model->m_bDrawHandVisualsOnly = 0;
+    }
 }
 
 static void UpdateBodyAlpha(bool bind, Gothic_II_Addon::oCNpc* npc) {
@@ -426,6 +442,11 @@ static void UpdateBodyAlpha(bool bind, Gothic_II_Addon::oCNpc* npc) {
             g_bodyAlpha.savedShowVisual = npc->showVisual ? 1 : 0;
             g_bodyAlpha.savedAlphaEnabled = npc->visualAlphaEnabled ? 1 : 0;
             g_bodyAlpha.savedAlpha = npc->visualAlpha;
+            Gothic_II_Addon::zCModel* model = npc->GetModel();
+            g_bodyAlpha.savedModelVisible =
+                (model && model->isVisible) ? 1 : 0;
+            g_bodyAlpha.savedHandsOnly =
+                (model && model->m_bDrawHandVisualsOnly) ? 1 : 0;
         }
         ForceBodyVisible(npc);
         return;
@@ -437,6 +458,12 @@ static void UpdateBodyAlpha(bool bind, Gothic_II_Addon::oCNpc* npc) {
             npc->visualAlphaEnabled =
                 g_bodyAlpha.savedAlphaEnabled ? 1 : 0;
             npc->visualAlpha = g_bodyAlpha.savedAlpha;
+            Gothic_II_Addon::zCModel* model = npc->GetModel();
+            if (model) {
+                model->isVisible = g_bodyAlpha.savedModelVisible ? 1 : 0;
+                model->m_bDrawHandVisualsOnly =
+                    g_bodyAlpha.savedHandsOnly ? 1 : 0;
+            }
         }
         g_bodyAlpha.npc = nullptr;
     }
@@ -475,12 +502,19 @@ static void __fastcall Hooked_zCWorld_Render(
     const int showVisual = npc->showVisual ? 1 : 0;
     const int alphaEnabled = npc->visualAlphaEnabled ? 1 : 0;
     const float alpha = npc->visualAlpha;
+    Gothic_II_Addon::zCModel* model = npc->GetModel();
+    const int modelVisible = (model && model->isVisible) ? 1 : 0;
+    const int handsOnly = (model && model->m_bDrawHandVisualsOnly) ? 1 : 0;
 
     ForceBodyVisible(npc);
     original(self, ignoredEdx, camera);
     npc->showVisual = showVisual;
     npc->visualAlphaEnabled = alphaEnabled ? 1 : 0;
     npc->visualAlpha = alpha;
+    if (model) {
+        model->isVisible = modelVisible;
+        model->m_bDrawHandVisualsOnly = handsOnly;
+    }
 }
 
 // Low-pass state of the horizontal yaw direction.
@@ -488,6 +522,14 @@ static bool g_yawValid = false;
 static float g_yawX = 0.0f;
 static float g_yawZ = 0.0f;
 static float g_yawInfluence = kYawInfluenceMovement;
+// Yaw that was actually written into the camera last frame (rate limiter).
+static float g_yawAppliedX = 1.0f;
+static float g_yawAppliedZ = 0.0f;
+
+// Previous camera sample, for the per-frame movement readout of the overlay.
+static bool g_diagValid = false;
+static Gothic_II_Addon::zVEC3 g_diagPrevPos;
+static Gothic_II_Addon::zVEC3 g_diagPrevAt;
 
 static float YawInfluenceTarget(Gothic_II_Addon::oCNpc* npc) {
     if (npc->interactMob)
@@ -518,21 +560,6 @@ static float PositionDeltaTime() {
     return seconds < kMaximumFrameTime ? seconds : kMaximumFrameTime;
 }
 
-// Clamps a vector to a maximum length.
-static Gothic_II_Addon::zVEC3 ClampLength(
-    const Gothic_II_Addon::zVEC3& value,
-    float maximum)
-{
-    const float length = value.Length();
-    if (length <= maximum || length <= 0.0f)
-        return value;
-    return value * Gothic_II_Addon::zVEC3(maximum / length);
-}
-
-// Last base position returned by the plugin (a rejected frame - no head bone,
-// no camera vob - must not move it).
-static Gothic_II_Addon::zVEC3 g_lastCameraBase;
-
 // Returns the camera base position: the player position, the smoothed head
 // offset and the height offset. Snaps on the first frame, after a teleport
 // and when no valid frame time is available.
@@ -558,35 +585,16 @@ static Gothic_II_Addon::zVEC3 ComputeCameraBasePosition(
         g_position.smoothedHeadOffset = headOffset;
     }
     else {
-        const Gothic_II_Addon::zVEC3 stable = g_position.smoothedHeadOffset;
-        // Only part of the animated displacement away from the stable offset
-        // reaches the filter: a bone pop is capped, not passed through.
-        const Gothic_II_Addon::zVEC3 target = stable + ClampLength(
-            (headOffset - stable) * Gothic_II_Addon::zVEC3(kHeadPositionInfluence),
-            kMaximumPositionLag);
-        const float alpha =
-            1.0f - std::exp(-deltaTime / kCameraFollowTime);
+        // First order low-pass towards the real head, full amplitude.
+        const float alpha = 1.0f - std::exp(-deltaTime / kCameraFollowTime);
+        const Gothic_II_Addon::zVEC3 previous = g_position.smoothedHeadOffset;
         g_position.smoothedHeadOffset =
-            stable + (target - stable) * Gothic_II_Addon::zVEC3(alpha);
+            previous + (headOffset - previous) * Gothic_II_Addon::zVEC3(alpha);
     }
 
-    Gothic_II_Addon::zVEC3 base = playerPos + g_position.smoothedHeadOffset +
+    const Gothic_II_Addon::zVEC3 base = playerPos +
+        g_position.smoothedHeadOffset +
         Gothic_II_Addon::zVEC3(0.0f, g_cameraHeightOffset, 0.0f);
-
-    // Speed limit on the relative eye movement. The player's own horizontal
-    // motion is translated into it first, so walking and running are never
-    // affected; only the part that comes from the animation or from the head
-    // being lifted (standing up after lying down) is limited.
-    if (g_position.valid && !snap) {
-        const Gothic_II_Addon::zVEC3 playerTravel =
-            playerPos - g_position.previousPlayerPosition;
-        const Gothic_II_Addon::zVEC3 previous = g_lastCameraBase;
-        const Gothic_II_Addon::zVEC3 relative = (base - previous) - playerTravel;
-        const Gothic_II_Addon::zVEC3 limited =
-            ClampLength(relative, kMaximumEyeSpeed * deltaTime);
-        if (limited.Length_Sqr() != relative.Length_Sqr())
-            base = previous + playerTravel + limited;
-    }
 
     g_position.valid = true;
     g_position.previousPlayerPosition = playerPos;
@@ -609,6 +617,7 @@ static void ApplyHeadCamera(
     if (!bind || !g_head.node) {
         g_yawValid = false;
         g_position.valid = false;
+        g_diagValid = false;
         return;
     }
 
@@ -691,6 +700,10 @@ static void ApplyHeadCamera(
     if (!g_yawValid || deltaTime <= 0.0f) {
         g_yawX = forward[VX];
         g_yawZ = forward[VZ];
+        // A snap (first frame, teleport, load) must not be rate limited: the
+        // applied direction jumps to the new one together with the filter.
+        g_yawAppliedX = forward[VX];
+        g_yawAppliedZ = forward[VZ];
         g_yawValid = true;
     } else {
         const float yawAlpha = 1.0f - std::exp(-deltaTime / kYawTime);
@@ -704,6 +717,35 @@ static void ApplyHeadCamera(
     }
     forward = Gothic_II_Addon::zVEC3(
         g_yawX / smoothedLen, 0.0f, g_yawZ / smoothedLen);
+
+    // Hard rate limit on the view yaw. Applied to the direction that actually
+    // goes into the camera, so no filter state can leak a jump into the view:
+    // the camera turns towards the target along the shorter arc and never by
+    // more than kMaximumYawRate * dt in one frame.
+    if (deltaTime > 0.0f) {
+        const float dot =
+            g_yawAppliedX * forward[VX] + g_yawAppliedZ * forward[VZ];
+        float angle = std::acos(dot > 1.0f ? 1.0f : (dot < -1.0f ? -1.0f : dot));
+        const float maximum = kMaximumYawRate * kDegreesToRadians * deltaTime;
+        if (angle > maximum) {
+            // Rotate the applied direction towards the target, not a lerp:
+            // exact for any angle, including a half turn.
+            const float cross =
+                g_yawAppliedX * forward[VZ] - g_yawAppliedZ * forward[VX];
+            const float step = (cross >= 0.0f ? 1.0f : -1.0f) * maximum;
+            const float cosine = std::cos(step);
+            const float sine = std::sin(step);
+            const float nx = g_yawAppliedX * cosine - g_yawAppliedZ * sine;
+            const float nz = g_yawAppliedX * sine + g_yawAppliedZ * cosine;
+            const float nlen = std::sqrt(nx * nx + nz * nz);
+            if (nlen > 1e-6f) {
+                forward[VX] = nx / nlen;
+                forward[VZ] = nz / nlen;
+            }
+        }
+    }
+    g_yawAppliedX = forward[VX];
+    g_yawAppliedZ = forward[VZ];
 
     // Right: always right = up x forward (right-handed basis). The sign must
     // never be taken from the engine's right vector: during mobsi (bench, bed)
@@ -729,7 +771,6 @@ static void ApplyHeadCamera(
     const float forwardDistance =
         g_cameraForwardOffset + g_neckForwardMaximum * ComputeNeckFactor();
     const Gothic_II_Addon::zVEC3 basePos = ComputeCameraBasePosition(npc, headPos);
-    g_lastCameraBase = basePos;
     const Gothic_II_Addon::zVEC3 eyePos =
         basePos + forward * Gothic_II_Addon::zVEC3(forwardDistance);
 
@@ -876,11 +917,10 @@ int Change_NearClipZ(Gothic_II_Addon::zCOptionEntry& entry) {
 }
 
 // On a new game / a load the movement state of the previous world is invalid:
-// without a snap the speed limit would translate the whole jump into a glide.
+// the filters must snap instead of gliding from the old position and yaw.
 static void ResetLoadState() {
     g_nativeFirstPersonActive = false;
     ResetHeadState();
-    g_lastCameraBase = Gothic_II_Addon::zVEC3(0.0f);
 }
 
 void Game_Entry() {}
@@ -912,7 +952,6 @@ void Game_Exit() {
     if (g_nativeFirstPersonActive)
         SetNativeFirstPerson(false);
     ResetHeadState();
-    g_lastCameraBase = Gothic_II_Addon::zVEC3(0.0f);
 }
 
 // Declared here, defined after the game callbacks.
@@ -958,8 +997,10 @@ static void RenderDiagnostics() {
     CStringA text;
     text += "[zFP] on=";
     text += g_nativeFirstPersonActive ? "1" : "0";
-    text += " hook=";
+    text += " wr=";
     text += g_worldRenderHook ? "1" : "0";
+    text += " ai=";
+    text += g_doAIHook ? "1" : "0";
     text += " mode=";
     // zSTRING has ToChar(); GetVector() belongs to CStringA only.
     if (camMode.IsEmpty())
@@ -967,34 +1008,61 @@ static void RenderDiagnostics() {
     else
         text += camMode.ToChar();
     if (npc) {
-        text += " show=";
+        text += " sv=";
         text += npc->showVisual ? "1" : "0";
-        text += " aEn=";
+        text += " ae=";
         text += npc->visualAlphaEnabled ? "1" : "0";
         text += " a=";
         text += npc->visualAlpha; // real32 is formatted by CStringA directly
-        if (npc->GetModel()) {
-            text += " hands=";
-            text += npc->GetModel()->m_bDrawHandVisualsOnly ? "1" : "0";
-            text += " inv=";
-            text += npc->GetModel()->isVisible ? "1" : "0";
+        // vis = the vob still owns a visual at all (0 means it was destroyed,
+        // not hidden).
+        text += " vis=";
+        text += npc->visual ? "1" : "0";
+        Gothic_II_Addon::zCModel* model = npc->GetModel();
+        if (model) {
+            // mv = zCModel::isVisible, ho = m_bDrawHandVisualsOnly.
+            text += " mv=";
+            text += model->isVisible ? "1" : "0";
+            text += " ho=";
+            text += model->m_bDrawHandVisualsOnly ? "1" : "0";
         }
     }
     if (camVob) {
-        const Gothic_II_Addon::zVEC3 right = camVob->trafoObjToWorld.GetRightVector();
-        const Gothic_II_Addon::zVEC3 up = camVob->trafoObjToWorld.GetUpVector();
-        const Gothic_II_Addon::zVEC3 at = camVob->trafoObjToWorld.GetAtVector();
-        // Handedness: (right x up) . at is positive for a valid basis.
-        const float handedness = right.Cross(up).Dot(at);
-        text += " hand=";
-        text += handedness;
-        text += " at=";
-        text += at[VX];
-        text += ",";
-        text += at[VY];
-        text += ",";
-        text += at[VZ];
+        const Gothic_II_Addon::zMAT4& trafo = camVob->trafoObjToWorld;
+        const Gothic_II_Addon::zVEC3 right = trafo.GetRightVector();
+        const Gothic_II_Addon::zVEC3 up = trafo.GetUpVector();
+        const Gothic_II_Addon::zVEC3 at = trafo.GetAtVector();
+        const Gothic_II_Addon::zVEC3 position = trafo.GetTranslation();
+        // Handedness: (right x up) . at is positive for a valid basis, negative
+        // means the basis is left-handed (world renders inside out).
+        text += " hd=";
+        text += right.Cross(up).Dot(at);
+
+        // Per-frame movement of the camera, in units and in degrees. A jerk
+        // shows up here as a spike; the amplitudes separate a position jolt
+        // (dp) from an angular one (da).
+        float deltaPos = 0.0f;
+        float deltaAng = 0.0f;
+        if (g_diagValid) {
+            deltaPos = position.Distance(g_diagPrevPos);
+            float cosine = at.Dot(g_diagPrevAt);
+            if (cosine > 1.0f)
+                cosine = 1.0f;
+            if (cosine < -1.0f)
+                cosine = -1.0f;
+            deltaAng = std::acos(cosine) * (180.0f / kPiValue);
+        }
+        g_diagPrevPos = position;
+        g_diagPrevAt = at;
+        g_diagValid = true;
+        text += " dp=";
+        text += deltaPos;
+        text += " da=";
+        text += deltaAng;
     }
+    // The print window accumulates text: without the clear the line would be
+    // drawn on top of itself every frame and become unreadable.
+    view->ClrPrintwin();
     view->PrintCXY(zSTRING(text.GetVector()));
 }
 
