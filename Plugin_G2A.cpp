@@ -1,27 +1,37 @@
-// zFirstPerson — native first-person toggle for Gothic II Addon.
+// zFirstPerson — G2A first-person mode experiments.
 namespace GOTHIC_ENGINE {
 
 static bool g_nativeFirstPersonActive = false;
-static int g_firstPersonLockDelay = 0;
+static bool g_delayedCameraLock = false;
+static ULONGLONG g_cameraLockDeadline = 0;
 
-static void SetNativeFirstPerson(bool enabled) {
+static void SetNativeFirstPerson(bool enabled, bool directMode) {
     Gothic_II_Addon::zCAICamera* camera =
         Gothic_II_Addon::zCAICamera::current;
     if (!camera) return;
 
     if (enabled) {
-        // Let the engine process the requested mode before locking camera changes.
         Gothic_II_Addon::zCAICamera::bCamChanges = 1;
-        camera->AI_FirstPerson();
 
-        // CAMMODFIRSTPERSON uses veloTrans=35 in the current G2A Caminst.
-        // Override the runtime values so the camera reaches its target in one update.
-        camera->veloTrans = 10000.0f;
-        camera->veloRot = 10000.0f;
+        if (directMode) {
+            // Home: bypass AI_FirstPerson and request the camera preset directly.
+            Gothic_II_Addon::zSTRING firstPersonMode("CAMMODFIRSTPERSON");
+            camera->SetMode(firstPersonMode, camera->targetVobList);
 
-        g_firstPersonLockDelay = 1;
+            g_delayedCameraLock = false;
+            g_cameraLockDeadline = 0;
+            Gothic_II_Addon::zCAICamera::bCamChanges = 0;
+        } else {
+            // Backslash: preserve the native transition and let it run for 2 seconds.
+            camera->AI_FirstPerson();
+
+            g_delayedCameraLock = true;
+            g_cameraLockDeadline = GetTickCount64() + 2000;
+        }
     } else {
-        g_firstPersonLockDelay = 0;
+        g_delayedCameraLock = false;
+        g_cameraLockDeadline = 0;
+
         camera->AI_Normal();
         Gothic_II_Addon::zCAICamera::bCamChanges = 1;
     }
@@ -32,24 +42,32 @@ static void SetNativeFirstPerson(bool enabled) {
 void Game_Entry() {}
 void Game_Init() {
     g_nativeFirstPersonActive = false;
-    g_firstPersonLockDelay = 0;
+    g_delayedCameraLock = false;
+    g_cameraLockDeadline = 0;
 }
 void Game_Exit() {
     if (g_nativeFirstPersonActive)
-        SetNativeFirstPerson(false);
+        SetNativeFirstPerson(false, false);
 }
 void Game_PreLoop() {}
 void Game_Loop() {
-    if (g_firstPersonLockDelay > 0) {
-        --g_firstPersonLockDelay;
-        if (g_firstPersonLockDelay == 0)
-            Gothic_II_Addon::zCAICamera::bCamChanges = 0;
+    if (g_delayedCameraLock &&
+        GetTickCount64() >= g_cameraLockDeadline) {
+        Gothic_II_Addon::zCAICamera::bCamChanges = 0;
+        g_delayedCameraLock = false;
+        g_cameraLockDeadline = 0;
     }
 
     if (!Gothic_II_Addon::zinput) return;
-    if (!Gothic_II_Addon::zinput->KeyToggled(KEY_HOME)) return;
 
-    SetNativeFirstPerson(!g_nativeFirstPersonActive);
+    if (Gothic_II_Addon::zinput->KeyToggled(KEY_HOME)) {
+        SetNativeFirstPerson(!g_nativeFirstPersonActive, true);
+        return;
+    }
+
+    if (Gothic_II_Addon::zinput->KeyToggled(KEY_BACKSLASH)) {
+        SetNativeFirstPerson(!g_nativeFirstPersonActive, false);
+    }
 }
 void Game_PostLoop() {}
 void Game_MenuLoop() {}
@@ -60,17 +78,20 @@ void Game_SaveBegin() {}
 void Game_SaveEnd() {}
 void Game_LoadBegin_NewGame() {
     g_nativeFirstPersonActive = false;
-    g_firstPersonLockDelay = 0;
+    g_delayedCameraLock = false;
+    g_cameraLockDeadline = 0;
 }
 void Game_LoadEnd_NewGame() {}
 void Game_LoadBegin_SaveGame() {
     g_nativeFirstPersonActive = false;
-    g_firstPersonLockDelay = 0;
+    g_delayedCameraLock = false;
+    g_cameraLockDeadline = 0;
 }
 void Game_LoadEnd_SaveGame() {}
 void Game_LoadBegin_ChangeLevel() {
     g_nativeFirstPersonActive = false;
-    g_firstPersonLockDelay = 0;
+    g_delayedCameraLock = false;
+    g_cameraLockDeadline = 0;
 }
 void Game_LoadEnd_ChangeLevel() {}
 void Game_LoadBegin_Trigger() {}
