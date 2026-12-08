@@ -1,0 +1,53 @@
+name: Build all four DLLs (G1/G1A/G2/G2A, one archive)
+
+on:
+  workflow_dispatch:      # ручной запуск кнопкой «Run workflow»
+
+jobs:
+  build-all:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Union SDK
+        shell: pwsh
+        run: |
+          $dst = Join-Path $env:ALLUSERSPROFILE 'Union\SDK'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Copy-Item -Recurse -Force 'UnionSDK\*' $dst
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build all four DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path Bin, PDB | Out-Null
+          $variants = @(
+            @{ cfg = 'G1 MT Release';  dll = 'zFirstPersonG1' },
+            @{ cfg = 'G2A MT Release'; dll = 'zFirstPersonG2A' }
+          )
+          foreach ($v in $variants) {
+            msbuild GothPlugin.vcxproj /m `
+              "/p:Configuration=$($v.cfg)" `
+              /p:Platform=Win32 `
+              /p:PlatformToolset=v143 `
+              "/p:TargetName=$($v.dll)" `
+              "/p:SolutionDir=$($PWD.Path)\"
+          }
+
+      - name: Include zFirstPerson Union menu configuration
+        shell: pwsh
+        run: |
+          Copy-Item -Force 'Plugin.d' 'Bin/zFirstPerson.d'
+
+
+      - name: Upload DLLs (one archive)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zFirstPerson-all-dlls
+          path: |
+            Bin/*.dll
+            Bin/zFirstPerson.d
+          if-no-files-found: error
