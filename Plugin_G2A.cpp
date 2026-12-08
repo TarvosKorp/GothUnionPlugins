@@ -431,6 +431,8 @@ static float YawInfluenceTarget(Gothic_II_Addon::oCNpc* npc) {
 struct PositionState {
     bool valid = false;
     Gothic_II_Addon::zVEC3 smoothedHeadOffset;
+    // Smoothed feet height: stairs and ledges change it in a single frame.
+    float smoothedPlayerY = 0.0f;
     Gothic_II_Addon::zVEC3 previousPlayerPosition;
     Gothic_II_Addon::zVEC3 previousHeadPosition;
 };
@@ -466,6 +468,7 @@ static Gothic_II_Addon::zVEC3 ComputeCameraBasePosition(
 
     if (snap) {
         g_position.smoothedHeadOffset = headOffset;
+        g_position.smoothedPlayerY = playerPos[VY];
     }
     else {
         const Gothic_II_Addon::zVEC3 stable = g_position.smoothedHeadOffset;
@@ -485,13 +488,16 @@ static Gothic_II_Addon::zVEC3 ComputeCameraBasePosition(
             smoothed = headOffset +
                 lagVector * Gothic_II_Addon::zVEC3(kMaximumPositionLag / lag);
         g_position.smoothedHeadOffset = smoothed;
+        g_position.smoothedPlayerY += (playerPos[VY] - g_position.smoothedPlayerY) * alpha;
     }
 
     g_position.valid = true;
     g_position.previousPlayerPosition = playerPos;
     g_position.previousHeadPosition = headPos;
 
-    return playerPos + g_position.smoothedHeadOffset +
+    const Gothic_II_Addon::zVEC3 smoothedBase(
+        playerPos[VX], g_position.smoothedPlayerY, playerPos[VZ]);
+    return smoothedBase + g_position.smoothedHeadOffset +
         Gothic_II_Addon::zVEC3(0.0f, g_cameraHeightOffset, 0.0f);
 }
 
