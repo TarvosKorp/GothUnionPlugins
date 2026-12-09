@@ -42,12 +42,9 @@ using GetStateHookFunction =
 static CInvoke<GetStateHookFunction>* g_getStateHook = nullptr;
 static bool g_getStateHookTried = false;
 
-// oCAIHuman::_WalkCycle ends in PC_Turnings only when none of the movement,
-// weapon, sneak or strafe modes took the input. In a state where the hero may
-// turn (normal, combat, strafe) that function runs every frame, with or
-// without a mouse delta; in a locked state (mobsi, item use, dialog, death,
-// menus) it does not. That makes it a reliable "the body can turn" flag for
-// the camera-only look, without depending on the Turn calls made elsewhere.
+// oCAIHuman::PC_Turnings is the gate through which the mouse turn reaches the
+// body. While R is held at rest the plugin takes the mouse for a camera-only
+// look, so that one call is suppressed. Everywhere else the original runs.
 using PCTurningsHookFunction =
     void(__fastcall*)(Gothic_II_Addon::oCAIHuman*, void*, int);
 static CInvoke<PCTurningsHookFunction>* g_pcTurningsHook = nullptr;
@@ -59,13 +56,6 @@ static const uintptr_t kPCTurningsAddress = 0x69A940;
 // The raw GAME_LOOK state, stored by the input hook even when the engine gets
 // zero. Only GAME_LOOK is stored; the first-person look key is just swallowed.
 static float g_lookKeyState = 0.0f;
-
-// A body turn is considered "recent" for a few frames. This hides the frame
-// ordering between the player AI and the camera AI and keeps one skipped turn
-// from switching the view mode by itself.
-static unsigned long g_viewFrame = 0;
-static unsigned long g_lastBodyTurnFrame = 0;
-static const unsigned long kBodyTurnHoldFrames = 6;
 
 // ---------------------------------------------------------------------------
 // Mouse look: pitch, free look and lookback
@@ -80,16 +70,18 @@ static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
 
-// Free look. The engine gives the mouse to the hero in the states where the
-// body can still turn; there the plugin must not add a second rotation, or
-// the two cancel each other. In the locked states (mobsi, item use, dialog,
-// death) and while R is held at rest the body cannot turn, so the view is
-// turned here on both axes and the body keeps its own facing. The same limit
-// as the pitch keeps the view from winding around the body. As soon as the
-// player moves or fights, the view returns in front of the body.
+// Free look. The engine gives the mouse to the body in the states where the
+// body can still turn; there the plugin must not add a second rotation, or the
+// two cancel each other. Those states form a short blacklist (locomotion, the
+// resting stance, combat modes, pause screens); everywhere else the body keeps
+// its facing and the view is turned here on both axes. The same limit as the
+// pitch keeps the view from winding around the body. As soon as the player
+// moves, fights or a pause screen opens, the view returns in front of the body.
 static const float kFreeYawMaxDegrees = 85.0f;
 static const float kFreeYawReturnSpeed = 240.0f; // degrees per second
-static float g_freeYawDegrees = 0.0f;
+static const float kFreeYawSmoothTime = 0.05f;   // like the body yaw filter
+static float g_freeYawDegrees = 0.0f;            // input target
+static float g_freeYawSmoothed = 0.0f;           // applied to the camera
 
 // Lookback (GAME_LOOK while running): the view glides around behind the hero
 // while the key is held and back when it is released. It may pass the free
@@ -197,6 +189,19 @@ static bool LookKeyDown() {
     return g_lookKeyState > 0.5f;
 }
 
+// Screens that own the cursor and the hero. The plugin view is frozen there:
+// no free look, no pitch, and the raw look key goes back to the engine.
+static bool ViewIsPaused(Gothic_II_Addon::oCNpc* npc) {
+    if (MenuOwnsMouse())
+        return true;
+    if (!npc)
+        return false;
+    if ((npc->GetBodyState() & Gothic_II_Addon::BS_ONLY_STATE) ==
+        Gothic_II_Addon::BS_INVENTORY)
+        return true;
+    return npc->openinventory != 0;
+}
+
 // Rebuilds the horizontal speed from the world position of this frame.
 static void UpdateMovementState(
     Gothic_II_Addon::oCNpc* npc,
@@ -246,9 +251,9 @@ static bool PlayerIsRunning(Gothic_II_Addon::oCNpc* npc) {
 // Input hooks
 // ---------------------------------------------------------------------------
 // The engine keeps GAME_LOOK for itself and also uses it in the focus code
-// (picking up items/talking), so the value is stored before it is hidden. Menus
-// are excluded: R may mean something in a menu, and the plugin view is frozen
-// there anyway.
+// (picking up items/talking), so the value is stored before it is hidden. Pause
+// screens are excluded: keys may mean something there, and the plugin view is
+// frozen anyway.
 static float __fastcall Hooked_zCInput_GetState(
     Gothic_II_Addon::zCInput* input,
     void* ignoredEdx,
@@ -259,13 +264,15 @@ static float __fastcall Hooked_zCInput_GetState(
 
     if (key == (unsigned short)GAME_LOOK) {
         g_lookKeyState = value;
-        if (g_nativeFirstPersonActive && !MenuOwnsMouse())
+        if (g_nativeFirstPersonActive &&
+            !ViewIsPaused(Gothic_II_Addon::player))
             return 0.0f;
     }
     else if (key == (unsigned short)GAME_LOOK_FP) {
         // The native first-person head look fights the plugin camera. R is
         // GAME_LOOK, so this mostly protects custom bindings.
-        if (g_nativeFirstPersonActive && !MenuOwnsMouse())
+        if (g_nativeFirstPersonActive &&
+            !ViewIsPaused(Gothic_II_Addon::player))
             return 0.0f;
     }
     return value;
@@ -283,9 +290,7 @@ static void __fastcall Hooked_oCAIHuman_PC_Turnings(
     if (g_nativeFirstPersonActive && self && self->npc &&
         self->npc == Gothic_II_Addon::player)
     {
-        g_lastBodyTurnFrame = g_viewFrame;
-
-        if (!MenuOwnsMouse() && LookKeyDown() &&
+        if (!ViewIsPaused(self->npc) && LookKeyDown() &&
             g_playerSpeed <= kIdleSpeed &&
             self->npc->GetWeaponMode() ==
                 Gothic_II_Addon::NPC_WEAPON_NONE)
@@ -331,18 +336,18 @@ static void InstallInputHooks() {
 // Drops every view offset that is tied to the current world.
 static void ResetViewState() {
     g_freeYawDegrees = 0.0f;
+    g_freeYawSmoothed = 0.0f;
     g_lookWeight = 0.0f;
     g_lastPlayerPositionValid = false;
     g_idleSeconds = 0.0f;
     g_playerSpeed = 0.0f;
-    g_lastBodyTurnFrame = g_viewFrame;
 }
 
-// Body states in which the hero is busy with something else: a mobsi, an item,
-// a spell, a document, death. The engine does not turn the body here, so the
-// view has to do it. Combat states are deliberately absent - the body still
-// aims there and the view must stay attached to it.
-static bool BodyStateAllowsFreeLook(int state) {
+// States in which the hero is busy with an interaction instead of a combat
+// mode: a mobsi, an item, a spell, a document, death. A weapon may still be in
+// hand there, but the body is not aiming, so these stay outside the combat
+// part of the blacklist.
+static bool BodyStateIsInteraction(int state) {
     switch (state) {
     case Gothic_II_Addon::BS_ITEMINTERACT:
     case Gothic_II_Addon::BS_MOBINTERACT:
@@ -366,8 +371,10 @@ static bool BodyStateAllowsFreeLook(int state) {
     }
 }
 
-// Locomotion states: the body is the thing that aims and turns here. The
-// camera must stay attached to it unless R explicitly asks for a rest look.
+// Standard locomotion (plus the resting stance, BS_STAND): the body is the
+// thing that aims and turns here, so the view must stay attached to it unless R
+// explicitly asks for a camera-only look. Jump, climb and fall are included so
+// the view does not detach mid-air.
 static bool BodyStateIsLocomotion(int state) {
     switch (state) {
     case Gothic_II_Addon::BS_STAND:
@@ -396,8 +403,9 @@ static void UpdateViewInput(
         return;
     UpdateMovementState(npc, deltaTime);
 
-    if (MenuOwnsMouse()) {
-        // A key pressed in a menu must not leak into the view when it closes.
+    if (ViewIsPaused(npc)) {
+        // A key pressed in a pause screen must not leak into the view when it
+        // closes.
         g_lookKeyState = 0.0f;
         return;
     }
@@ -428,32 +436,31 @@ static void UpdateViewInput(
             g_lookWeight = 0.0f;
     }
 
-    // Free look. The engine itself turns the body in the normal states, and
-    // PC_Turnings runs there every frame; in a locked state it does not. That
-    // signal is only used outside locomotion states, so it can never add a
-    // second rotation where the body already follows the mouse. R at rest
-    // suppresses the body turn in the PC_Turnings hook and explicitly asks
-    // for the camera-only view.
+    // Free look is the default. The blacklist contains only the states where
+    // the body itself must own the horizontal aim:
+    //  - standard locomotion, including plain idle (BS_STAND);
+    //  - combat modes, i.e. a weapon is drawn and the hero is not busy with an
+    //    interaction animation;
+    //  - pause screens, handled above.
+    // Everything else - mobsi, item use, casting, sitting, death, the small
+    // transition states - is free. This replaces the old whitelist, which kept
+    // missing short interaction animations.
     const bool moving = PlayerIsMoving();
     const int weaponMode = npc->GetWeaponMode();
     const int bodyState =
         npc->GetBodyState() & Gothic_II_Addon::BS_ONLY_STATE;
-    const bool combatStance =
+    const bool combatMode =
         weaponMode != Gothic_II_Addon::NPC_WEAPON_NONE &&
-        !BodyStateAllowsFreeLook(bodyState);
-    const bool bodyTurnedRecently =
-        g_viewFrame - g_lastBodyTurnFrame <= kBodyTurnHoldFrames;
+        !BodyStateIsInteraction(bodyState);
+    const bool freeLookBlacklisted =
+        BodyStateIsLocomotion(bodyState) || combatMode;
+    // R at rest is the explicit exception to the idle part of the blacklist.
+    // The same condition suppresses the body turn in PC_Turnings, so the view
+    // turns without dragging the hero.
     const bool manualLook = LookKeyDown() && !moving &&
         weaponMode == Gothic_II_Addon::NPC_WEAPON_NONE;
-    const bool inDialog = npc->GetTalkingWith() != nullptr;
-    // A movement lock (dialog, document, scripted scene) means the body will
-    // not follow the mouse either, so the view has to do the turning.
-    const bool bodyLocked = npc->IsMovLock() != 0;
-    const bool freeLook = !moving && g_lookWeight <= 0.0f &&
-        (manualLook || inDialog || bodyLocked ||
-         (!combatStance &&
-          (BodyStateAllowsFreeLook(bodyState) ||
-           (!BodyStateIsLocomotion(bodyState) && !bodyTurnedRecently))));
+    const bool freeLook = g_lookWeight <= 0.0f &&
+        (manualLook || !freeLookBlacklisted);
     if (freeLook) {
         // Positive yaw in the camera code turns left, so the mouse has to be
         // subtracted: moving the mouse right turns the view right.
@@ -472,6 +479,22 @@ static void UpdateViewInput(
         else
             g_freeYawDegrees = g_freeYawDegrees < -step
                 ? g_freeYawDegrees + step : 0.0f;
+    }
+
+    // A weak time-based low-pass on the camera-only offset, matching the way
+    // the body direction is smoothed. The input target stays immediate and
+    // clamped; only the value applied to the camera is softened.
+    if (deltaTime <= 0.0f) {
+        g_freeYawSmoothed = g_freeYawDegrees;
+    }
+    else {
+        const float freeAlpha =
+            1.0f - std::exp(-deltaTime / kFreeYawSmoothTime);
+        g_freeYawSmoothed +=
+            (g_freeYawDegrees - g_freeYawSmoothed) * freeAlpha;
+        if (g_freeYawDegrees == 0.0f &&
+            std::fabs(g_freeYawSmoothed) < 0.01f)
+            g_freeYawSmoothed = 0.0f;
     }
 }
 
@@ -1199,7 +1222,7 @@ static void ApplyHeadCamera(
     // filter behind it. A positive angle turns left, which is why the mouse
     // delta is subtracted where the free look is accumulated.
     const float viewYawDegrees =
-        g_freeYawDegrees + kLookBackYawDegrees * g_lookWeight;
+        g_freeYawSmoothed + kLookBackYawDegrees * g_lookWeight;
     if (viewYawDegrees != 0.0f) {
         const float turn = viewYawDegrees * kPiValue / 180.0f;
         const float turnCs = std::cos(turn);
@@ -1470,9 +1493,7 @@ void Game_Loop() {
     if (g_pluginEnabled != g_nativeFirstPersonActive)
         SetNativeFirstPerson(g_pluginEnabled);
 }
-// Frame counter for the "the body turned recently" check. Kept outside Game_Loop:
-// the input state and the PC_Turnings hook both run before it.
-void Game_PostLoop() { g_viewFrame++; }
+void Game_PostLoop() {}
 
 void Game_MenuLoop() {}
 
