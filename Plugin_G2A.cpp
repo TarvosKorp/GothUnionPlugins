@@ -505,7 +505,8 @@ static void UpdateHeadVisibility(bool hide, Gothic_II_Addon::oCNpc* npc) {
 
 struct MeshHeadMask {
     Gothic_II_Addon::zCProgMeshProto::zCSubMesh* subMesh = nullptr;
-    std::vector<unsigned short> original; // copy of the original indices
+    // Copy of the original triangles, owned by the plugin.
+    std::vector<Gothic_II_Addon::zCProgMeshProto::zTPMTriangle> original;
 };
 
 static std::vector<MeshHeadMask> g_meshHeadMask;
@@ -515,15 +516,17 @@ static void RestoreMeshIndices() {
         Gothic_II_Addon::zCProgMeshProto::zCSubMesh* subMesh = mask.subMesh;
         if (!subMesh || mask.original.empty())
             continue;
-        // A rebuilt submesh has a different buffer; writing the old indices
+        // A rebuilt submesh has a different buffer; writing the old triangles
         // into it would corrupt a mesh that no longer matches them.
         if (subMesh->triList.GetNum() != (int)mask.original.size())
             continue;
-        unsigned short* indices = subMesh->triList.GetArray();
-        if (!indices)
+        Gothic_II_Addon::zCProgMeshProto::zTPMTriangle* triangles =
+            subMesh->triList.GetArray();
+        if (!triangles)
             continue;
-        std::memcpy(indices, &mask.original[0],
-            mask.original.size() * sizeof(unsigned short));
+        std::memcpy(triangles, &mask.original[0],
+            mask.original.size() *
+                sizeof(Gothic_II_Addon::zCProgMeshProto::zTPMTriangle));
     }
     g_meshHeadMask.clear();
 }
@@ -543,7 +546,7 @@ static bool BuildHeadVertexMask(
     int headNodeIndex,
     HeadVertexMask& mask)
 {
-    const int numVerts = mesh->posList.GetNumInList();
+    const int numVerts = mesh->posList.GetNum();
     const unsigned char* stream = mesh->vertWeightStream;
     if (numVerts <= 0 || !stream)
         return false;
@@ -642,21 +645,26 @@ static void RebuildHeadMeshMask(Gothic_II_Addon::zCModel* model) {
             Gothic_II_Addon::zCProgMeshProto::zCSubMesh& subMesh =
                 mesh->subMeshList[sub];
             const int count = subMesh.triList.GetNum();
-            const unsigned short* indices = subMesh.triList.GetArray();
-            if (count <= 0 || !indices)
+            const Gothic_II_Addon::zCProgMeshProto::zTPMTriangle* triangles =
+                subMesh.triList.GetArray();
+            if (count <= 0 || !triangles)
                 continue;
 
             bool touchesHead = false;
             for (int i = 0; i < count && !touchesHead; ++i) {
-                if (IsHeadVertex(*mask, indices[i]))
-                    touchesHead = true;
+                for (int corner = 0; corner < 3; ++corner) {
+                    if (IsHeadVertex(*mask, triangles[i].wedge[corner])) {
+                        touchesHead = true;
+                        break;
+                    }
+                }
             }
             if (!touchesHead)
                 continue;
 
             MeshHeadMask headMask;
             headMask.subMesh = &subMesh;
-            headMask.original.assign(indices, indices + count);
+            headMask.original.assign(triangles, triangles + count);
             g_meshHeadMask.push_back(headMask);
         }
     }
@@ -707,8 +715,9 @@ static void UpdateHeadMesh(bool hide, Gothic_II_Addon::zCModel* model) {
             continue;
         if (subMesh->triList.GetNum() != (int)headMask.original.size())
             continue;
-        unsigned short* indices = subMesh->triList.GetArray();
-        if (!indices)
+        Gothic_II_Addon::zCProgMeshProto::zTPMTriangle* triangles =
+            subMesh->triList.GetArray();
+        if (!triangles)
             continue;
 
         // The mesh this submesh belongs to.
@@ -729,19 +738,26 @@ static void UpdateHeadMesh(bool hide, Gothic_II_Addon::zCModel* model) {
         if (!mask)
             continue;
 
+        // Triangles that touch the head are packed to the end of the array,
+        // the rest keep their order, and the counter is lowered to the number
+        // that is left - so the renderer never reaches them.
         const int count = (int)headMask.original.size();
         int kept = 0;
-        for (int triangle = 0; triangle < count; triangle += 3) {
-            if (IsHeadVertex(*mask, headMask.original[triangle]) ||
-                IsHeadVertex(*mask, headMask.original[triangle + 1]) ||
-                IsHeadVertex(*mask, headMask.original[triangle + 2])) {
+        for (int index = 0; index < count; ++index) {
+            const Gothic_II_Addon::zCProgMeshProto::zTPMTriangle& triangle =
+                headMask.original[index];
+            bool touchesHead = false;
+            for (int corner = 0; corner < 3; ++corner) {
+                if (IsHeadVertex(*mask, triangle.wedge[corner])) {
+                    touchesHead = true;
+                    break;
+                }
+            }
+            if (touchesHead)
                 continue;
-            }
-            if (kept != triangle) {
-                std::memcpy(indices + kept, &headMask.original[triangle],
-                    3 * sizeof(unsigned short));
-            }
-            kept += 3;
+            if (kept != index)
+                triangles[kept] = triangle;
+            ++kept;
         }
         if (kept == count)
             continue;
