@@ -506,7 +506,7 @@ static void UpdateHeadVisibility(bool hide, Gothic_II_Addon::oCNpc* npc) {
 struct MeshHeadMask {
     Gothic_II_Addon::zCProgMeshProto::zCSubMesh* subMesh = nullptr;
     // Copy of the original triangles, owned by the plugin.
-    std::vector<Gothic_II_Addon::zCProgMeshProto::zTPMTriangle> original;
+    std::vector<Gothic_II_Addon::zTPMTriangle> original;
 };
 
 static std::vector<MeshHeadMask> g_meshHeadMask;
@@ -520,13 +520,12 @@ static void RestoreMeshIndices() {
         // into it would corrupt a mesh that no longer matches them.
         if (subMesh->triList.GetNum() != (int)mask.original.size())
             continue;
-        Gothic_II_Addon::zCProgMeshProto::zTPMTriangle* triangles =
+        Gothic_II_Addon::zTPMTriangle* triangles =
             subMesh->triList.GetArray();
         if (!triangles)
             continue;
         std::memcpy(triangles, &mask.original[0],
-            mask.original.size() *
-                sizeof(Gothic_II_Addon::zCProgMeshProto::zTPMTriangle));
+            mask.original.size() * sizeof(Gothic_II_Addon::zTPMTriangle));
     }
     g_meshHeadMask.clear();
 }
@@ -645,7 +644,7 @@ static void RebuildHeadMeshMask(Gothic_II_Addon::zCModel* model) {
             Gothic_II_Addon::zCProgMeshProto::zCSubMesh& subMesh =
                 mesh->subMeshList[sub];
             const int count = subMesh.triList.GetNum();
-            const Gothic_II_Addon::zCProgMeshProto::zTPMTriangle* triangles =
+            const Gothic_II_Addon::zTPMTriangle* triangles =
                 subMesh.triList.GetArray();
             if (count <= 0 || !triangles)
                 continue;
@@ -715,7 +714,7 @@ static void UpdateHeadMesh(bool hide, Gothic_II_Addon::zCModel* model) {
             continue;
         if (subMesh->triList.GetNum() != (int)headMask.original.size())
             continue;
-        Gothic_II_Addon::zCProgMeshProto::zTPMTriangle* triangles =
+        Gothic_II_Addon::zTPMTriangle* triangles =
             subMesh->triList.GetArray();
         if (!triangles)
             continue;
@@ -744,7 +743,7 @@ static void UpdateHeadMesh(bool hide, Gothic_II_Addon::zCModel* model) {
         const int count = (int)headMask.original.size();
         int kept = 0;
         for (int index = 0; index < count; ++index) {
-            const Gothic_II_Addon::zCProgMeshProto::zTPMTriangle& triangle =
+            const Gothic_II_Addon::zTPMTriangle& triangle =
                 headMask.original[index];
             bool touchesHead = false;
             for (int corner = 0; corner < 3; ++corner) {
