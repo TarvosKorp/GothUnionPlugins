@@ -46,9 +46,7 @@ instance MENU_ZFIRSTPERSON_SETTINGS(C_MENU_DEF)
   items[14] = "zFirtsPerson:MENUITEM_BIP_ROTATION_CHOICE";
   items[15] = "zFirtsPerson:MENUITEM_MOB_PARENT";
   items[16] = "zFirtsPerson:MENUITEM_MOB_PARENT_CHOICE";
-  items[17] = "zFirtsPerson:MENUITEM_FREE_ROTATION";
-  items[18] = "zFirtsPerson:MENUITEM_FREE_ROTATION_CHOICE";
-  items[19] = "UNION_MENUITEM_BACK";
+  items[17] = "UNION_MENUITEM_BACK";
   flags     = flags | MENU_SHOW_INFO;
 };
 
@@ -279,26 +277,4 @@ instance MENUITEM_MOB_PARENT_CHOICE(C_MENU_ITEM_DEF)
   onchgsetoption        = "XRotationMobParent";
   onchgsetoptionsection = SECTION;
   text[0] = "Bip01|Bip01 Pelvis|Bip01 Spine|Bip01 Neck|Bip01 Head";
-};
-
-instance MENUITEM_FREE_ROTATION(C_MENU_ITEM)
-{
-  C_MENU_ITEM_TEXT_BASE();
-  posy = MENU_START_Y + MENU_DY * 9;
-  text[0] = Str_GetLocalizedString(
-    "Поворот обзора от тела",
-    "Turning the view away from the body",
-    "Blickdrehung vom Körper weg",
-    "Obrót widoku od ciała"
-  );
-};
-
-instance MENUITEM_FREE_ROTATION_CHOICE(C_MENU_ITEM_DEF)
-{
-  C_MENUITEM_CHOICE_BASE();
-  posy = MENU_START_Y + MENU_DY * 9 + MENU_CHOICE_YPLUS;
-  onchgsetoption        = "XFreeRotation";
-  onchgsetoptionsection = SECTION;
-  // 19 entries, 0..180 degrees, step 10. 0 keeps the view on the body.
-  text[0] = "0|10|20|30|40|50|60|70|80|90|100|110|120|130|140|150|160|170|180";
 };
