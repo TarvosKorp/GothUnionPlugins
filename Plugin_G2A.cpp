@@ -30,7 +30,7 @@ static CInvoke<DoAIHookFunction>* g_doAIHook = nullptr;
 static bool g_doAIHookTried = false;
 
 // ---------------------------------------------------------------------------
-// Pitch (mouse-driven)
+// Mouse look: pitch, free look and lookback
 // ---------------------------------------------------------------------------
 // The native first-person camera turns the pitch by 0.6 degrees per mouse
 // unit. The engine turns the hero horizontally at a similar scale with the
@@ -41,6 +41,33 @@ static const float kMouseDegreesPerUnit = 0.6f;
 static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
+
+// Free look. The engine gives the mouse to the hero in the states where the
+// body can still turn, and the plugin replaces the whole camera basis, so the
+// mouse has to be read here. At rest the view can be turned away from the
+// body on both axes, the body keeps its own facing and never follows. The
+// same limit as the pitch keeps the view from winding around the body. As
+// soon as the player moves or fights, the view returns in front of the body.
+static const float kFreeYawMaxDegrees = 85.0f;
+static const float kFreeYawReturnSpeed = 240.0f; // degrees per second
+static float g_freeYawDegrees = 0.0f;
+
+// Lookback (GAME_LOOK while running): the view glides around behind the hero
+// while the key is held and back when it is released. It may pass the free
+// look limit on the way; only a running hero uses it.
+static const float kLookBackYawDegrees = 180.0f;
+static const float kLookStateTime = 0.25f; // blend in/out, seconds
+static float g_lookWeight = 0.0f;
+
+// The player counts as moving while the world position changes faster than
+// the idle speed. The position has to stay put for a moment, so a single
+// animation pop or a collision push cannot switch the view state by itself.
+static const float kIdleSpeed = 4.0f;  // cm/s
+static const float kIdleDelay = 0.05f; // seconds
+static bool g_lastPlayerPositionValid = false;
+static Gothic_II_Addon::zVEC3 g_lastPlayerPosition;
+static float g_idleSeconds = 0.0f;
+static float g_playerSpeed = 0.0f;
 
 // Menu options (section zFirtsPerson of Gothic.ini), see Plugin.d.
 // The plugin is enabled right after start; the option switches the mode.
@@ -117,7 +144,83 @@ static const float kYawBoneSignMinimum = 0.3f;
 static const float kFovToleranceDegrees = 0.01f;
 static const float kPiValue = 3.14159265358979f;
 
-static void UpdatePitchInput() {
+// A menu (pause, character sheet, journal) owns the mouse. The view must not
+// rotate at all while one is open, on either axis.
+static bool MenuOwnsMouse() {
+    return Gothic_II_Addon::zCMenu::GetActive() != nullptr;
+}
+
+static bool LookKeyDown() {
+    return Gothic_II_Addon::zinput &&
+        Gothic_II_Addon::zinput->GetState((unsigned short)GAME_LOOK) > 0.5f;
+}
+
+// Rebuilds the horizontal speed from the world position of this frame.
+static void UpdateMovementState(
+    Gothic_II_Addon::oCNpc* npc,
+    float deltaTime)
+{
+    if (!npc || deltaTime <= 0.0f) {
+        g_lastPlayerPositionValid = false;
+        g_idleSeconds = kIdleDelay;
+        g_playerSpeed = 0.0f;
+        return;
+    }
+    const Gothic_II_Addon::zVEC3 position = npc->GetPositionWorld();
+    if (!g_lastPlayerPositionValid) {
+        g_lastPlayerPosition = position;
+        g_lastPlayerPositionValid = true;
+        g_idleSeconds = kIdleDelay;
+        g_playerSpeed = 0.0f;
+        return;
+    }
+    const float dx = position[VX] - g_lastPlayerPosition[VX];
+    const float dy = position[VY] - g_lastPlayerPosition[VY];
+    const float dz = position[VZ] - g_lastPlayerPosition[VZ];
+    g_lastPlayerPosition = position;
+    g_playerSpeed = std::sqrt(dx * dx + dy * dy + dz * dz) / deltaTime;
+    if (g_playerSpeed > kIdleSpeed)
+        g_idleSeconds = 0.0f;
+    else
+        g_idleSeconds += deltaTime;
+}
+
+static bool PlayerIsMoving() {
+    return g_playerSpeed > kIdleSpeed || g_idleSeconds < kIdleDelay;
+}
+
+// The hero is running, not walking (Shift) and not sneaking. walkmode is the
+// engine's own current gait, so the plugin follows the same rules the player
+// sees; the movement requirement keeps a stale gait from firing at rest.
+static bool PlayerIsRunning(Gothic_II_Addon::oCNpc* npc) {
+    if (g_playerSpeed <= kIdleSpeed)
+        return false;
+    Gothic_II_Addon::oCAniCtrl_Human* anictrl = npc->GetAnictrl();
+    return anictrl != nullptr &&
+        anictrl->walkmode == Gothic_II_Addon::ANI_WALKMODE_RUN;
+}
+
+// Drops every view offset that is tied to the current world.
+static void ResetViewState() {
+    g_freeYawDegrees = 0.0f;
+    g_lookWeight = 0.0f;
+    g_lastPlayerPositionValid = false;
+    g_idleSeconds = 0.0f;
+    g_playerSpeed = 0.0f;
+}
+
+// Reads the mouse of this frame and updates pitch, free look and lookback.
+static void UpdateViewInput(
+    Gothic_II_Addon::oCNpc* npc,
+    float deltaTime)
+{
+    if (!npc)
+        return;
+    UpdateMovementState(npc, deltaTime);
+
+    if (MenuOwnsMouse() || !Gothic_II_Addon::zinput)
+        return;
+
     float mouseX = 0.0f;
     float mouseY = 0.0f;
     float mouseWheel = 0.0f;
@@ -127,6 +230,44 @@ static void UpdatePitchInput() {
     if (next < kPitchMinDegrees) next = kPitchMinDegrees;
     if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
     g_pitchDegrees = next;
+
+    // Lookback: only while actually running and only from the engine's look
+    // key. The weight blends so the view swings around instead of snapping.
+    const bool lookTarget =
+        LookKeyDown() && PlayerIsRunning(npc);
+    if (deltaTime <= 0.0f) {
+        g_lookWeight = lookTarget ? 1.0f : 0.0f;
+    }
+    else {
+        const float lookAlpha = 1.0f - std::exp(-deltaTime / kLookStateTime);
+        g_lookWeight += ((lookTarget ? 1.0f : 0.0f) - g_lookWeight) * lookAlpha;
+        if (g_lookWeight < 1e-3f)
+            g_lookWeight = 0.0f;
+    }
+
+    // Free look: rest only, and only while the body is free (no mobsi, no
+    // weapon drawn). The lookback owns the view while it is returning.
+    const bool moving = PlayerIsMoving();
+    const bool freeLook = !moving && g_lookWeight <= 0.0f &&
+        npc->interactMob == nullptr &&
+        npc->GetWeaponMode() == Gothic_II_Addon::NPC_WEAPON_NONE;
+    if (freeLook) {
+        float yaw = g_freeYawDegrees + mouseX * kMouseDegreesPerUnit;
+        if (yaw < -kFreeYawMaxDegrees) yaw = -kFreeYawMaxDegrees;
+        if (yaw > kFreeYawMaxDegrees) yaw = kFreeYawMaxDegrees;
+        g_freeYawDegrees = yaw;
+    }
+    else if (g_freeYawDegrees != 0.0f && deltaTime > 0.0f) {
+        // Moving, fighting or a mobsi: pull the view back in front of the
+        // body at a fixed speed, so the offset can never wind up.
+        const float step = kFreeYawReturnSpeed * deltaTime;
+        if (g_freeYawDegrees > 0.0f)
+            g_freeYawDegrees = g_freeYawDegrees > step
+                ? g_freeYawDegrees - step : 0.0f;
+        else
+            g_freeYawDegrees = g_freeYawDegrees < -step
+                ? g_freeYawDegrees + step : 0.0f;
+    }
 }
 
 // Smoothstep of the pitch between the neck start and full angles.
@@ -749,6 +890,7 @@ static void ApplyHeadCamera(
     UpdateNearClip(bind);
     if (!bind || !g_head.node) {
         g_yawValid = false;
+        ResetViewState();
         return;
     }
 
@@ -756,7 +898,12 @@ static void ApplyHeadCamera(
     // camera to. Done before the camera is read, so this frame is not dragged.
     FinishCameraLeadIn(camera);
 
-    UpdatePitchInput();
+    // Frame time of this frame (0 = no valid sample).
+    const float deltaTime = FrameDeltaTime();
+
+    // Mouse look of this frame: pitch, free look and lookback. The movement
+    // state that picks between them is sampled here as well.
+    UpdateViewInput(npc, deltaTime);
 
     Gothic_II_Addon::zVEC3 forward;
     Gothic_II_Addon::zCVob* camVob = camera->camVob;
@@ -792,9 +939,6 @@ static void ApplyHeadCamera(
     }
     forward[VX] /= forwardLen;
     forward[VZ] /= forwardLen;
-
-    // Frame time of this frame (0 = no valid sample).
-    const float deltaTime = FrameDeltaTime();
 
     // Blend the bone direction toward body facing by the state weight.
     const float yawTarget = YawInfluenceTarget(npc);
@@ -844,6 +988,23 @@ static void ApplyHeadCamera(
     }
     forward = Gothic_II_Addon::zVEC3(
         g_yawX / smoothedLen, 0.0f, g_yawZ / smoothedLen);
+
+    // Camera-only yaw: free look at rest and lookback. Applied after the
+    // body-relative filter, so the mouse turns the view without dragging the
+    // hero or the filter behind it. Clockwise seen from above (towards the
+    // hero's right) for a positive angle, the same sense as the old free
+    // rotation.
+    const float viewYawDegrees =
+        g_freeYawDegrees + kLookBackYawDegrees * g_lookWeight;
+    if (viewYawDegrees != 0.0f) {
+        const float turn = viewYawDegrees * kPiValue / 180.0f;
+        const float turnCs = std::cos(turn);
+        const float turnSn = std::sin(turn);
+        forward = Gothic_II_Addon::zVEC3(
+            forward[VX] * turnCs - forward[VZ] * turnSn,
+            0.0f,
+            forward[VX] * turnSn + forward[VZ] * turnCs);
+    }
 
     // Right: always right = up x forward (right-handed basis). The sign must
     // never be taken from the engine's right vector: during mobsi (bench, bed)
@@ -948,6 +1109,7 @@ static void SetNativeFirstPerson(bool enabled) {
     Gothic_II_Addon::zCAICamera::bCamChanges = enabled ? 0 : 1;
 
     g_pitchDegrees = 0.0f;
+    ResetViewState();
     g_nativeFirstPersonActive = enabled;
 }
 
@@ -1049,6 +1211,8 @@ int Change_XRotationMobParent(Gothic_II_Addon::zCOptionEntry& entry) {
 // filter must snap instead of gliding from the old direction.
 static void ResetLoadState() {
     g_nativeFirstPersonActive = false;
+    g_pitchDegrees = 0.0f;
+    ResetViewState();
     ResetHeadState();
 }
 
