@@ -58,6 +58,22 @@ static float g_freeYawDegrees = 0.0f;
 static const float kLookBackYawDegrees = 180.0f;
 static const float kLookStateTime = 0.25f; // blend in/out, seconds
 static float g_lookWeight = 0.0f;
+static const float kLookBackDistance = 20.0f; // cm the eye moves back while looking back
+
+// Body facing, sampled every frame: a change between two frames is a turn the
+// engine made with the mouse (or keys), which the camera must not repeat.
+static const float kBodyTurnCos = 0.99999f;  // ~0.26 degrees
+static bool g_bodyForwardValid = false;
+static float g_bodyForwardX = 0.0f;
+static float g_bodyForwardZ = 0.0f;
+
+// R held at rest: the camera turns, the body stays. The engine's horizontal
+// mouse delta is hidden from the hero while this is set (see the GetMousePos
+// hook). g_viewReturning: R was released, the camera goes back to the body.
+static bool g_hideBodyMouseX = false;
+static bool g_readingMouse = false;
+static bool g_keyLookPrev = false;
+static bool g_viewReturning = false;
 
 // The player counts as moving while the world position changes faster than
 // the idle speed. The position has to stay put for a moment, so a single
@@ -204,6 +220,10 @@ static bool PlayerIsRunning(Gothic_II_Addon::oCNpc* npc) {
 static void ResetViewState() {
     g_freeYawDegrees = 0.0f;
     g_lookWeight = 0.0f;
+    g_bodyForwardValid = false;
+    g_hideBodyMouseX = false;
+    g_keyLookPrev = false;
+    g_viewReturning = false;
     g_lastPlayerPositionValid = false;
     g_idleSeconds = 0.0f;
     g_playerSpeed = 0.0f;
@@ -218,23 +238,45 @@ static void UpdateViewInput(
         return;
     UpdateMovementState(npc, deltaTime);
 
+    Gothic_II_Addon::zVEC3 bodyForward = npc->GetAtVectorWorld();
+    const float bodyLen = std::sqrt(
+        bodyForward[VX] * bodyForward[VX] + bodyForward[VZ] * bodyForward[VZ]);
+    bool bodyTurned = false;
+    if (bodyLen > 1e-6f) {
+        const float bx = bodyForward[VX] / bodyLen;
+        const float bz = bodyForward[VZ] / bodyLen;
+        bodyTurned = g_bodyForwardValid &&
+            bx * g_bodyForwardX + bz * g_bodyForwardZ < kBodyTurnCos;
+        g_bodyForwardX = bx;
+        g_bodyForwardZ = bz;
+        g_bodyForwardValid = true;
+    }
+
+    g_hideBodyMouseX = false;
     if (MenuOwnsMouse() || !Gothic_II_Addon::zinput)
         return;
 
     float mouseX = 0.0f;
     float mouseY = 0.0f;
     float mouseWheel = 0.0f;
+    g_readingMouse = true;
     Gothic_II_Addon::zinput->GetMousePos(mouseX, mouseY, mouseWheel);
+    g_readingMouse = false;
 
     float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit;
     if (next < kPitchMinDegrees) next = kPitchMinDegrees;
     if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
     g_pitchDegrees = next;
 
+    // The look key (R) is the engine's own look. It locks the hero's movement,
+    // which stops the hero from turning and from stopping a run. Lift it.
+    const bool lookKey = LookKeyDown();
+    if (lookKey && npc->interactMob == nullptr && npc->IsMovLock())
+        npc->SetMovLock(0);
+
     // Lookback: only while actually running and only from the engine's look
     // key. The weight blends so the view swings around instead of snapping.
-    const bool lookTarget =
-        LookKeyDown() && PlayerIsRunning(npc);
+    const bool lookTarget = lookKey && PlayerIsRunning(npc);
     if (deltaTime <= 0.0f) {
         g_lookWeight = lookTarget ? 1.0f : 0.0f;
     }
@@ -245,12 +287,23 @@ static void UpdateViewInput(
             g_lookWeight = 0.0f;
     }
 
-    // Free look: rest only, and only while the body is free (no mobsi, no
-    // weapon drawn). The lookback owns the view while it is returning.
+    // Free look: at rest, no lookback, no weapon drawn. R held at rest turns
+    // the camera alone. Without R, the camera takes the mouse only where the
+    // engine did not turn the body itself (mobsi, inventory, ...). When R is
+    // released the camera returns to the body.
     const bool moving = PlayerIsMoving();
-    const bool freeLook = !moving && g_lookWeight <= 0.0f &&
-        npc->interactMob == nullptr &&
+    const bool restFree = !moving && g_lookWeight <= 0.0f &&
         npc->GetWeaponMode() == Gothic_II_Addon::NPC_WEAPON_NONE;
+    const bool keyLook = lookKey && restFree && npc->interactMob == nullptr;
+    if (keyLook)
+        g_viewReturning = false;
+    else if (g_keyLookPrev)
+        g_viewReturning = true;
+    g_keyLookPrev = keyLook;
+
+    g_hideBodyMouseX = keyLook;
+    const bool freeLook = restFree && !g_viewReturning &&
+        (keyLook || !bodyTurned);
     if (freeLook) {
         float yaw = g_freeYawDegrees + mouseX * kMouseDegreesPerUnit;
         if (yaw < -kFreeYawMaxDegrees) yaw = -kFreeYawMaxDegrees;
@@ -268,6 +321,8 @@ static void UpdateViewInput(
             g_freeYawDegrees = g_freeYawDegrees < -step
                 ? g_freeYawDegrees + step : 0.0f;
     }
+    if (g_freeYawDegrees == 0.0f)
+        g_viewReturning = false;
 }
 
 // Smoothstep of the pitch between the neck start and full angles.
@@ -1001,9 +1056,9 @@ static void ApplyHeadCamera(
         const float turnCs = std::cos(turn);
         const float turnSn = std::sin(turn);
         forward = Gothic_II_Addon::zVEC3(
-            forward[VX] * turnCs - forward[VZ] * turnSn,
+            forward[VX] * turnCs + forward[VZ] * turnSn,
             0.0f,
-            forward[VX] * turnSn + forward[VZ] * turnCs);
+            -forward[VX] * turnSn + forward[VZ] * turnCs);
     }
 
     // Right: always right = up x forward (right-handed basis). The sign must
@@ -1028,7 +1083,8 @@ static void ApplyHeadCamera(
 
     // Position: the head plus a forward push that grows when looking down.
     const float forwardDistance =
-        g_cameraForwardOffset + g_neckForwardMaximum * ComputeNeckFactor();
+        g_cameraForwardOffset + g_neckForwardMaximum * ComputeNeckFactor() +
+        kLookBackDistance * g_lookWeight;
     const Gothic_II_Addon::zVEC3 basePos = ComputeCameraBasePosition(headPos);
     const Gothic_II_Addon::zVEC3 eyePos =
         basePos + forward * Gothic_II_Addon::zVEC3(forwardDistance);
@@ -1089,6 +1145,40 @@ static void InstallRenderHook() {
     if (!CCallBack::IsHooked(const_cast<THookInfo&>(g_worldRenderHook->GetHookInfo()))) {
         delete g_worldRenderHook;
         g_worldRenderHook = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// zCInput_Win32::GetMousePos hook (R-held look: the camera takes the mouse)
+// ---------------------------------------------------------------------------
+static const uint32 kMouseGetPosAddress = 0x004D5730;
+using MouseGetPosFunction =
+    void(__fastcall*)(void*, void*, float&, float&, float&);
+static CInvoke<MouseGetPosFunction>* g_mouseGetPosHook = nullptr;
+static bool g_mouseGetPosHookTried = false;
+
+static void __fastcall Hooked_zInput_GetMousePos(
+    void* self, void* ignoredEdx, float& x, float& y, float& z)
+{
+    MouseGetPosFunction original =
+        static_cast<MouseGetPosFunction>(*g_mouseGetPosHook);
+    original(self, ignoredEdx, x, y, z);
+    if (g_hideBodyMouseX && !g_readingMouse)
+        x = 0.0f;
+}
+
+static void InstallMouseGetPosHook() {
+    if (g_mouseGetPosHook || g_mouseGetPosHookTried)
+        return;
+    g_mouseGetPosHookTried = true;
+
+    g_mouseGetPosHook = new CInvoke<MouseGetPosFunction>(
+        reinterpret_cast<void*>(static_cast<uintptr_t>(kMouseGetPosAddress)),
+        reinterpret_cast<void*>(&Hooked_zInput_GetMousePos),
+        IVK_NORMAL);
+    if (!CCallBack::IsHooked(const_cast<THookInfo&>(g_mouseGetPosHook->GetHookInfo()))) {
+        delete g_mouseGetPosHook;
+        g_mouseGetPosHook = nullptr;
     }
 }
 
@@ -1256,6 +1346,7 @@ void Game_PreLoop() {}
 void Game_Loop() {
     InstallDoAIHook();
     InstallRenderHook();
+    InstallMouseGetPosHook();
 
     // The mode follows the menu option; it is applied as soon as the camera exists.
     if (g_pluginEnabled != g_nativeFirstPersonActive)
