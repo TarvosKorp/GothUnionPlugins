@@ -93,13 +93,13 @@ static const float kLookStateTime = 0.25f; // blend in/out, seconds
 static float g_lookWeight = 0.0f;
 
 // The player counts as moving while the world position changes faster than
-// the idle speed. The position has to stay put for a moment, so a single
-// animation pop or a collision push cannot switch the view state by itself.
+// the idle speed. A hero who just started walking still counts as moving for
+// a moment, so the state cannot flap on the first slower frames.
 static const float kIdleSpeed = 4.0f;  // cm/s
-static const float kIdleDelay = 0.05f; // seconds
+static const float kMoveHoldSeconds = 0.06f;
 static bool g_lastPlayerPositionValid = false;
 static Gothic_II_Addon::zVEC3 g_lastPlayerPosition;
-static float g_idleSeconds = 0.0f;
+static float g_speedReleaseSeconds = 0.0f; // time since the last fast frame
 static float g_playerSpeed = 0.0f;
 
 // Menu options (section zFirtsPerson of Gothic.ini), see Plugin.d.
@@ -189,17 +189,18 @@ static bool LookKeyDown() {
     return g_lookKeyState > 0.5f;
 }
 
-// Screens that own the cursor and the hero. The plugin view is frozen there:
-// no free look, no pitch, and the raw look key goes back to the engine.
+// Screens that own the cursor and the hero: every menu (pause, character
+// sheet, journal, options, save/load) and the inventory. The plugin view is
+// frozen there: no free look, no pitch, and the raw look key goes back to the
+// engine, so its own pause rules stay exactly as in the original game.
 static bool ViewIsPaused(Gothic_II_Addon::oCNpc* npc) {
     if (MenuOwnsMouse())
         return true;
     if (!npc)
         return false;
-    if ((npc->GetBodyState() & Gothic_II_Addon::BS_ONLY_STATE) ==
-        Gothic_II_Addon::BS_INVENTORY)
+    if (npc->openinventory != 0)
         return true;
-    return npc->openinventory != 0;
+    return npc->GetBodyState() == Gothic_II_Addon::BS_INVENTORY;
 }
 
 // Rebuilds the horizontal speed from the world position of this frame.
@@ -209,7 +210,7 @@ static void UpdateMovementState(
 {
     if (!npc || deltaTime <= 0.0f) {
         g_lastPlayerPositionValid = false;
-        g_idleSeconds = kIdleDelay;
+        g_speedReleaseSeconds = kMoveHoldSeconds;
         g_playerSpeed = 0.0f;
         return;
     }
@@ -217,7 +218,7 @@ static void UpdateMovementState(
     if (!g_lastPlayerPositionValid) {
         g_lastPlayerPosition = position;
         g_lastPlayerPositionValid = true;
-        g_idleSeconds = kIdleDelay;
+        g_speedReleaseSeconds = kMoveHoldSeconds;
         g_playerSpeed = 0.0f;
         return;
     }
@@ -227,13 +228,14 @@ static void UpdateMovementState(
     g_lastPlayerPosition = position;
     g_playerSpeed = std::sqrt(dx * dx + dy * dy + dz * dz) / deltaTime;
     if (g_playerSpeed > kIdleSpeed)
-        g_idleSeconds = 0.0f;
+        g_speedReleaseSeconds = 0.0f;
     else
-        g_idleSeconds += deltaTime;
+        g_speedReleaseSeconds += deltaTime;
 }
 
 static bool PlayerIsMoving() {
-    return g_playerSpeed > kIdleSpeed || g_idleSeconds < kIdleDelay;
+    return g_playerSpeed > kIdleSpeed ||
+        g_speedReleaseSeconds < kMoveHoldSeconds;
 }
 
 // The hero is running, not walking (Shift) and not sneaking. walkmode is the
@@ -290,10 +292,11 @@ static void __fastcall Hooked_oCAIHuman_PC_Turnings(
     if (g_nativeFirstPersonActive && self && self->npc &&
         self->npc == Gothic_II_Addon::player)
     {
-        if (!ViewIsPaused(self->npc) && LookKeyDown() &&
+        Gothic_II_Addon::oCNpc* npc = self->npc;
+        if (!ViewIsPaused(npc) && LookKeyDown() &&
             g_playerSpeed <= kIdleSpeed &&
-            self->npc->GetWeaponMode() ==
-                Gothic_II_Addon::NPC_WEAPON_NONE)
+            npc->GetWeaponMode() == Gothic_II_Addon::NPC_WEAPON_NONE &&
+            npc->GetTalkingWith() == nullptr && !npc->IsDead())
         {
             return;
         }
@@ -339,42 +342,29 @@ static void ResetViewState() {
     g_freeYawSmoothed = 0.0f;
     g_lookWeight = 0.0f;
     g_lastPlayerPositionValid = false;
-    g_idleSeconds = 0.0f;
+    g_speedReleaseSeconds = kMoveHoldSeconds;
     g_playerSpeed = 0.0f;
 }
 
-// States in which the hero is busy with an interaction instead of a combat
-// mode: a mobsi, an item, a spell, a document, death. A weapon may still be in
-// hand there, but the body is not aiming, so these stay outside the combat
-// part of the blacklist.
-static bool BodyStateIsInteraction(int state) {
+// Combat and hunt stances. These stay locked even with the hands free: the
+// hero still aims the body there, so the view must follow it.
+static bool BodyStateIsCombat(int state) {
     switch (state) {
-    case Gothic_II_Addon::BS_ITEMINTERACT:
-    case Gothic_II_Addon::BS_MOBINTERACT:
-    case Gothic_II_Addon::BS_MOBINTERACT_INTERRUPT:
-    case Gothic_II_Addon::BS_TAKEITEM:
-    case Gothic_II_Addon::BS_DROPITEM:
-    case Gothic_II_Addon::BS_THROWITEM:
-    case Gothic_II_Addon::BS_PICKPOCKET:
-    case Gothic_II_Addon::BS_INVENTORY:
-    case Gothic_II_Addon::BS_SIT:
-    case Gothic_II_Addon::BS_LIE:
-    case Gothic_II_Addon::BS_STUMBLE:
-    case Gothic_II_Addon::BS_UNCONSCIOUS:
-    case Gothic_II_Addon::BS_DEAD:
-    case Gothic_II_Addon::BS_PETRIFIED:
-    case Gothic_II_Addon::BS_CONTROLLING:
-    case Gothic_II_Addon::BS_CASTING:
+    case Gothic_II_Addon::BS_AIMNEAR:
+    case Gothic_II_Addon::BS_AIMFAR:
+    case Gothic_II_Addon::BS_HIT:
+    case Gothic_II_Addon::BS_PARADE:
         return true;
     default:
         return false;
     }
 }
 
-// Standard locomotion (plus the resting stance, BS_STAND): the body is the
-// thing that aims and turns here, so the view must stay attached to it unless R
-// explicitly asks for a camera-only look. Jump, climb and fall are included so
-// the view does not detach mid-air.
+// Standard states: idle, locomotion, jump and fall. The body is the thing that
+// aims, turns and picks items up here - the "ambient" states of the game - so
+// the view must stay attached to it unless R explicitly asks for a camera-only
+// look. A fall (including one down the stairs that ends in a light injury) is
+// still locomotion for the camera.
 static bool BodyStateIsLocomotion(int state) {
     switch (state) {
     case Gothic_II_Addon::BS_STAND:
@@ -438,27 +428,28 @@ static void UpdateViewInput(
 
     // Free look is the default. The blacklist contains only the states where
     // the body itself must own the horizontal aim:
-    //  - standard locomotion, including plain idle (BS_STAND);
-    //  - combat modes, i.e. a weapon is drawn and the hero is not busy with an
-    //    interaction animation;
+    //  - standard idle and locomotion, including a weapon in hand: the hero
+    //    still turns to the mouse there and picks items up, so the view must
+    //    stay attached;
+    //  - combat and hunt stances;
     //  - pause screens, handled above.
-    // Everything else - mobsi, item use, casting, sitting, death, the small
-    // transition states - is free. This replaces the old whitelist, which kept
-    // missing short interaction animations.
+    // Everything else - mobsi, item use, casting, sitting, the small transition
+    // states - is free. This replaces the old whitelist, which kept missing
+    // short interaction animations.
     const bool moving = PlayerIsMoving();
     const int weaponMode = npc->GetWeaponMode();
-    const int bodyState =
-        npc->GetBodyState() & Gothic_II_Addon::BS_ONLY_STATE;
-    const bool combatMode =
-        weaponMode != Gothic_II_Addon::NPC_WEAPON_NONE &&
-        !BodyStateIsInteraction(bodyState);
+    // GetBodyState already masks down to the state number.
+    const int bodyState = npc->GetBodyState();
+    const bool combatMode = BodyStateIsCombat(bodyState);
     const bool freeLookBlacklisted =
         BodyStateIsLocomotion(bodyState) || combatMode;
+    const bool inDialog = npc->GetTalkingWith() != nullptr;
     // R at rest is the explicit exception to the idle part of the blacklist.
     // The same condition suppresses the body turn in PC_Turnings, so the view
     // turns without dragging the hero.
     const bool manualLook = LookKeyDown() && !moving &&
-        weaponMode == Gothic_II_Addon::NPC_WEAPON_NONE;
+        weaponMode == Gothic_II_Addon::NPC_WEAPON_NONE &&
+        !inDialog && !npc->IsDead();
     const bool freeLook = g_lookWeight <= 0.0f &&
         (manualLook || !freeLookBlacklisted);
     if (freeLook) {
