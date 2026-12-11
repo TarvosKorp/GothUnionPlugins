@@ -11,8 +11,10 @@
 // Head attachments (helmet, jaws, anything under the head) are hidden the same
 // way.
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace GOTHIC_ENGINE {
@@ -384,6 +386,140 @@ static bool BodyStateIsLocomotion(int state) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Runtime state monitor (Home key)
+// ---------------------------------------------------------------------------
+// Detects the raw engine states: the body state (name + number), the full
+// state flags and modifiers, the weapon mode and the interaction flags. The
+// block dumps exactly these values, without any classification, into a log
+// file, so the concrete states of a recorded situation can be read offline.
+// Home toggles the monitor. The file sits next to the plugin (System\Autorun)
+// and is truncated on every start. Only a change writes a line, so the
+// per-frame polling does not flood the log; repeated identical frames are
+// dropped.
+static bool g_monitorEnabled = false;
+static bool g_homeKeyWasDown = false;
+static FILE* g_monitorFile = nullptr;
+static std::string g_lastMonitorSignature;
+static float g_monitorElapsedSeconds = 0.0f;
+
+// Resolves the folder the plugin was loaded from. The module path is the only
+// reliable way to find it: the process working directory is not guaranteed to
+// stay on System, and the plugin lives in System\Autorun.
+static bool BuildMonitorLogPath(char* out, size_t size) {
+    if (!out || size == 0)
+        return false;
+    out[0] = '\0';
+
+    char modulePath[MAX_PATH] = {};
+    HMODULE module = nullptr;
+    // Any address inside this DLL resolves the module; a data address avoids
+    // the function-pointer to data-pointer cast.
+    if (::GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(&g_monitorFile), &module) &&
+        module && ::GetModuleFileNameA(module, modulePath, MAX_PATH) > 0) {
+        char* lastSlash = std::strrchr(modulePath, '\\');
+        if (lastSlash)
+            *(lastSlash + 1) = '\0';
+        else
+            modulePath[0] = '\0';
+        std::snprintf(out, size, "%szFirstPerson.log", modulePath);
+        return true;
+    }
+
+    // Fallback: the game runs from System and the plugin from System\Autorun.
+    std::snprintf(out, size, "Autorun\\zFirstPerson.log");
+    return true;
+}
+
+// Opens the log once per process. Mode "w" truncates, so a new game session
+// never accumulates after the old ones.
+static void OpenMonitorLog() {
+    if (g_monitorFile)
+        return;
+    char path[MAX_PATH] = {};
+    BuildMonitorLogPath(path, sizeof(path));
+    g_monitorFile = std::fopen(path, "w");
+    if (g_monitorFile) {
+        std::fprintf(g_monitorFile,
+            "zFirstPerson state monitor\n"
+            "path: %s\n"
+            "Home toggles the monitor. Lines are written only when the state "
+            "changes.\n",
+            path);
+        std::fflush(g_monitorFile);
+    }
+}
+
+static void CloseMonitorLog() {
+    if (g_monitorFile) {
+        std::fclose(g_monitorFile);
+        g_monitorFile = nullptr;
+    }
+}
+
+static void WriteMonitorLine(const char* text) {
+    if (!g_monitorFile || !text)
+        return;
+    std::fputs(text, g_monitorFile);
+    std::fflush(g_monitorFile);
+}
+
+// Home toggles the monitor. The physical key is read with GetAsyncKeyState so
+// the engine's menu key-repeat cannot fire the toggle several times during one
+// hold; the edge is detected here as well.
+static void UpdateMonitorToggle() {
+    const bool homeDown = (::GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
+    if (homeDown && !g_homeKeyWasDown) {
+        g_monitorEnabled = !g_monitorEnabled;
+        g_lastMonitorSignature.clear();
+        WriteMonitorLine(g_monitorEnabled
+            ? "==== monitor ON ====\n"
+            : "==== monitor OFF ====\n");
+    }
+    g_homeKeyWasDown = homeDown;
+}
+
+// Writes one line whenever any monitored engine value changes. The signature
+// carries only raw engine values, so the log is a plain state dump with no
+// derived classification.
+static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
+    if (!g_monitorEnabled || !g_monitorFile || !npc)
+        return;
+
+    const int bodyState = npc->GetBodyState();
+    const int fullBodyState = npc->GetFullBodyState();
+    const int weaponMode = npc->GetWeaponMode();
+    const bool mobInteract = npc->interactMob != nullptr;
+    const bool inventory = npc->openinventory != 0;
+    const bool dialog = npc->GetTalkingWith() != nullptr;
+    const bool dead = npc->IsDead() != 0;
+
+    char signature[256];
+    std::snprintf(signature, sizeof(signature),
+        "b=%d f=%d w=%d mob=%d inv=%d dlg=%d dead=%d",
+        bodyState, fullBodyState, weaponMode, mobInteract ? 1 : 0,
+        inventory ? 1 : 0, dialog ? 1 : 0, dead ? 1 : 0);
+    if (g_lastMonitorSignature == signature)
+        return;
+    g_lastMonitorSignature = signature;
+
+    const Gothic_II_Addon::zSTRING stateName = npc->GetBodyStateName();
+    const Gothic_II_Addon::zSTRING modifierNames =
+        npc->GetBodyStateModifierNames();
+    char line[512];
+    std::snprintf(line, sizeof(line),
+        "[%8.2fs] body=%s(%d) full=0x%X mods=%s | weapon=%d mob=%d inv=%d "
+        "talk=%d dead=%d\n",
+        (double)g_monitorElapsedSeconds, stateName.ToChar(), bodyState,
+        (unsigned int)fullBodyState, modifierNames.ToChar(),
+        weaponMode, mobInteract ? 1 : 0, inventory ? 1 : 0, dialog ? 1 : 0,
+        dead ? 1 : 0);
+    WriteMonitorLine(line);
+}
+
 // Reads the mouse of this frame and updates pitch, free look and lookback.
 static void UpdateViewInput(
     Gothic_II_Addon::oCNpc* npc,
@@ -392,6 +528,7 @@ static void UpdateViewInput(
     if (!npc)
         return;
     UpdateMovementState(npc, deltaTime);
+    MonitorLogFrame(npc);
 
     if (ViewIsPaused(npc)) {
         // A key pressed in a pause screen must not leak into the view when it
@@ -1108,6 +1245,9 @@ static void ApplyHeadCamera(
     UpdateFov(bind);
     UpdateNearClip(bind);
     if (!bind || !g_head.node) {
+        // Log the raw state here as well, so the states seen while the plugin
+        // camera is not bound (dialog, cutscene, pause) are not missed.
+        MonitorLogFrame(npc);
         g_yawValid = false;
         ResetViewState();
         return;
@@ -1441,6 +1581,7 @@ static void ResetLoadState() {
 void Game_Entry() {}
 void Game_Init() {
     g_nativeFirstPersonActive = false;
+    OpenMonitorLog();
 
     Gothic_II_Addon::zCOption* options = Gothic_II_Addon::zoptions;
     if (!options)
@@ -1473,12 +1614,18 @@ void Game_Exit() {
     if (g_nativeFirstPersonActive)
         SetNativeFirstPerson(false);
     ResetHeadState();
+    CloseMonitorLog();
 }
 void Game_PreLoop() {}
 void Game_Loop() {
     InstallInputHooks();
     InstallDoAIHook();
     InstallRenderHook();
+
+    // State monitor: the clock keeps running while the camera hook logs, and
+    // Home may toggle the monitor at any time.
+    g_monitorElapsedSeconds += FrameDeltaTime();
+    UpdateMonitorToggle();
 
     // The mode follows the menu option; it is applied as soon as the camera exists.
     if (g_pluginEnabled != g_nativeFirstPersonActive)
