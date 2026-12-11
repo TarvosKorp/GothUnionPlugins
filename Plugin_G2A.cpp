@@ -191,18 +191,29 @@ static bool LookKeyDown() {
     return g_lookKeyState > 0.5f;
 }
 
-// Screens that own the cursor and the hero: every menu (pause, character
-// sheet, journal, options, save/load) and the inventory. The plugin view is
-// frozen there: no free look, no pitch, and the raw look key goes back to the
-// engine, so its own pause rules stay exactly as in the original game.
+// Menus that own the cursor and the hero: pause, character sheet, journal,
+// options, save/load. The plugin view is frozen there: no free look, no pitch,
+// and the raw look key goes back to the engine, so its own pause rules stay
+// exactly as in the original game. The inventory is deliberately not in this
+// set: the view keeps working while it is open.
 static bool ViewIsPaused(Gothic_II_Addon::oCNpc* npc) {
-    if (MenuOwnsMouse())
+    (void)npc;
+    return MenuOwnsMouse();
+}
+
+// A dialogue is active. The engine may give the camera to its dialog camera
+// (CanBindHeadCamera then releases the head), but the body state still decides
+// the blacklist, so the dialogue has to be known here as well. The player's
+// talk partner is the direct signal; the conversation view covers the moments
+// where the partner is already cleared but the dialogue window is still up.
+static bool DialogIsActive(Gothic_II_Addon::oCNpc* npc) {
+    if (npc && npc->GetTalkingWith() != nullptr)
         return true;
-    if (!npc)
-        return false;
-    if (npc->openinventory != 0)
+    if (Gothic_II_Addon::ogame &&
+        Gothic_II_Addon::ogame->array_view_visible[
+            Gothic_II_Addon::oCGame::GAME_VIEW_CONVERSATION] != 0)
         return true;
-    return npc->GetBodyState() == Gothic_II_Addon::BS_INVENTORY;
+    return false;
 }
 
 // Rebuilds the horizontal speed from the world position of this frame.
@@ -495,13 +506,25 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
     const bool mobInteract = npc->interactMob != nullptr;
     const bool inventory = npc->openinventory != 0;
     const bool dialog = npc->GetTalkingWith() != nullptr;
+    const bool conversationView = Gothic_II_Addon::ogame &&
+        Gothic_II_Addon::ogame->array_view_visible[
+            Gothic_II_Addon::oCGame::GAME_VIEW_CONVERSATION] != 0;
     const bool dead = npc->IsDead() != 0;
+    // Raw camera state that decides whether the plugin camera is bound at all.
+    const Gothic_II_Addon::zCAICamera* camera =
+        Gothic_II_Addon::zCAICamera::current;
+    const bool dialogCam = camera && camera->dialogCam != nullptr;
+    const bool cutscene = camera && camera->inCutsceneMode != 0;
+    const char* rawCameraMode = camera ? camera->curcammode.ToChar() : nullptr;
+    const char* cameraMode = rawCameraMode ? rawCameraMode : "-";
 
     char signature[256];
     std::snprintf(signature, sizeof(signature),
-        "b=%d f=%d w=%d mob=%d inv=%d dlg=%d dead=%d",
+        "b=%d f=%d w=%d mob=%d inv=%d dlg=%d conv=%d dead=%d "
+        "cam=%s dcam=%d cut=%d",
         bodyState, fullBodyState, weaponMode, mobInteract ? 1 : 0,
-        inventory ? 1 : 0, dialog ? 1 : 0, dead ? 1 : 0);
+        inventory ? 1 : 0, dialog ? 1 : 0, conversationView ? 1 : 0,
+        dead ? 1 : 0, cameraMode, dialogCam ? 1 : 0, cutscene ? 1 : 0);
     if (g_lastMonitorSignature == signature)
         return;
     g_lastMonitorSignature = signature;
@@ -512,11 +535,12 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
     char line[512];
     std::snprintf(line, sizeof(line),
         "[%8.2fs] body=%s(%d) full=0x%X mods=%s | weapon=%d mob=%d inv=%d "
-        "talk=%d dead=%d\n",
+        "talk=%d conv=%d dead=%d | cam=%s dcam=%d cut=%d\n",
         (double)g_monitorElapsedSeconds, stateName.ToChar(), bodyState,
         (unsigned int)fullBodyState, modifierNames.ToChar(),
         weaponMode, mobInteract ? 1 : 0, inventory ? 1 : 0, dialog ? 1 : 0,
-        dead ? 1 : 0);
+        conversationView ? 1 : 0, dead ? 1 : 0, cameraMode,
+        dialogCam ? 1 : 0, cutscene ? 1 : 0);
     WriteMonitorLine(line);
 }
 
@@ -528,7 +552,6 @@ static void UpdateViewInput(
     if (!npc)
         return;
     UpdateMovementState(npc, deltaTime);
-    MonitorLogFrame(npc);
 
     if (ViewIsPaused(npc)) {
         // A key pressed in a pause screen must not leak into the view when it
@@ -566,10 +589,12 @@ static void UpdateViewInput(
     // Free look is the default. The blacklist contains only the states where
     // the body itself must own the horizontal aim:
     //  - standard idle and locomotion, including a weapon in hand: the hero
-    //    still turns to the mouse there and picks items up, so the view must
-    //    stay attached;
+    //    still turns to the mouse there, so the view must stay attached;
+    //  - item pickup: the body bends and turns toward the item;
     //  - combat and hunt stances;
     //  - pause screens, handled above.
+    // A dialogue and an open inventory keep the view free even though the body
+    // is standing still there: the player must be able to look around.
     // Everything else - mobsi, item use, casting, sitting, the small transition
     // states - is free. This replaces the old whitelist, which kept missing
     // short interaction animations.
@@ -577,10 +602,14 @@ static void UpdateViewInput(
     const int weaponMode = npc->GetWeaponMode();
     // GetBodyState already masks down to the state number.
     const int bodyState = npc->GetBodyState();
-    const bool combatMode = BodyStateIsCombat(bodyState);
-    const bool freeLookBlacklisted =
-        BodyStateIsLocomotion(bodyState) || combatMode;
-    const bool inDialog = npc->GetTalkingWith() != nullptr;
+    const bool inDialog = DialogIsActive(npc);
+    const bool inInventory = npc->openinventory != 0 ||
+        bodyState == Gothic_II_Addon::BS_INVENTORY;
+    const bool pickup = bodyState == Gothic_II_Addon::BS_TAKEITEM;
+    const bool freeLookBlacklisted = !inDialog && !inInventory &&
+        (BodyStateIsLocomotion(bodyState) ||
+         BodyStateIsCombat(bodyState) ||
+         pickup);
     // R at rest is the explicit exception to the idle part of the blacklist.
     // The same condition suppresses the body turn in PC_Turnings, so the view
     // turns without dragging the hero.
@@ -1245,9 +1274,6 @@ static void ApplyHeadCamera(
     UpdateFov(bind);
     UpdateNearClip(bind);
     if (!bind || !g_head.node) {
-        // Log the raw state here as well, so the states seen while the plugin
-        // camera is not bound (dialog, cutscene, pause) are not missed.
-        MonitorLogFrame(npc);
         g_yawValid = false;
         ResetViewState();
         return;
@@ -1622,10 +1648,14 @@ void Game_Loop() {
     InstallDoAIHook();
     InstallRenderHook();
 
-    // State monitor: the clock keeps running while the camera hook logs, and
-    // Home may toggle the monitor at any time.
+    // State monitor: sampled from the app loop, so states that suspend the
+    // camera AI (dialogue, inventory, pause) are captured too. The clock keeps
+    // running and Home may toggle the monitor at any time. The world guard
+    // keeps the sampler away from the main menu, where there is no player.
     g_monitorElapsedSeconds += FrameDeltaTime();
     UpdateMonitorToggle();
+    if (Gothic_II_Addon::ogame && Gothic_II_Addon::ogame->GetGameWorld())
+        MonitorLogFrame(Gothic_II_Addon::player);
 
     // The mode follows the menu option; it is applied as soon as the camera exists.
     if (g_pluginEnabled != g_nativeFirstPersonActive)
