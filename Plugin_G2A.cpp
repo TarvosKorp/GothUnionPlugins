@@ -191,16 +191,6 @@ static bool LookKeyDown() {
     return g_lookKeyState > 0.5f;
 }
 
-// Menus that own the cursor and the hero: pause, character sheet, journal,
-// options, save/load. The plugin view is frozen there: no free look, no pitch,
-// and the raw look key goes back to the engine, so its own pause rules stay
-// exactly as in the original game. The inventory is deliberately not in this
-// set: the view keeps working while it is open.
-static bool ViewIsPaused(Gothic_II_Addon::oCNpc* npc) {
-    (void)npc;
-    return MenuOwnsMouse();
-}
-
 // A dialogue is active. The engine may give the camera to its dialog camera
 // (CanBindHeadCamera then releases the head), but the body state still decides
 // the blacklist, so the dialogue has to be known here as well. The player's
@@ -214,6 +204,31 @@ static bool DialogIsActive(Gothic_II_Addon::oCNpc* npc) {
             Gothic_II_Addon::oCGame::GAME_VIEW_CONVERSATION] != 0)
         return true;
     return false;
+}
+
+// The player's inventory screen. The container's own state is the reliable
+// signal: during a pure inventory the hero's body state stays BS_STAND and the
+// openinventory bit stays clear, so the body flags alone cannot see the screen.
+// Reading a book or eating/drinking inside the inventory changes the body
+// state, which is why only those cases used to rotate the view.
+static bool InventoryIsOpen(Gothic_II_Addon::oCNpc* npc) {
+    if (!npc)
+        return false;
+    if (npc->inventory2.IsOpen() != 0)
+        return true;
+    if (npc->openinventory != 0)
+        return true;
+    return npc->GetBodyState() == Gothic_II_Addon::BS_INVENTORY;
+}
+
+// Menus that own the cursor and the hero: pause, character sheet, journal,
+// options, save/load. The plugin view is frozen there: no free look, no pitch,
+// and the raw look key goes back to the engine, so its own pause rules stay
+// exactly as in the original game. The inventory is not a menu for this
+// purpose, and a dialogue must not freeze the view either, even when the
+// engine implements its window as a menu.
+static bool ViewIsPaused(Gothic_II_Addon::oCNpc* npc) {
+    return MenuOwnsMouse() && !DialogIsActive(npc);
 }
 
 // Rebuilds the horizontal speed from the world position of this frame.
@@ -505,10 +520,14 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
     const int weaponMode = npc->GetWeaponMode();
     const bool mobInteract = npc->interactMob != nullptr;
     const bool inventory = npc->openinventory != 0;
+    const bool inventoryOpen = npc->inventory2.IsOpen() != 0;
     const bool dialog = npc->GetTalkingWith() != nullptr;
     const bool conversationView = Gothic_II_Addon::ogame &&
         Gothic_II_Addon::ogame->array_view_visible[
             Gothic_II_Addon::oCGame::GAME_VIEW_CONVERSATION] != 0;
+    const bool menu = MenuOwnsMouse();
+    const bool paused = Gothic_II_Addon::ogame &&
+        Gothic_II_Addon::ogame->IsOnPause();
     const bool dead = npc->IsDead() != 0;
     // Raw camera state that decides whether the plugin camera is bound at all.
     const Gothic_II_Addon::zCAICamera* camera =
@@ -520,10 +539,11 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
 
     char signature[256];
     std::snprintf(signature, sizeof(signature),
-        "b=%d f=%d w=%d mob=%d inv=%d dlg=%d conv=%d dead=%d "
-        "cam=%s dcam=%d cut=%d",
+        "b=%d f=%d w=%d mob=%d inv=%d invopen=%d dlg=%d conv=%d "
+        "menu=%d pause=%d dead=%d cam=%s dcam=%d cut=%d",
         bodyState, fullBodyState, weaponMode, mobInteract ? 1 : 0,
-        inventory ? 1 : 0, dialog ? 1 : 0, conversationView ? 1 : 0,
+        inventory ? 1 : 0, inventoryOpen ? 1 : 0, dialog ? 1 : 0,
+        conversationView ? 1 : 0, menu ? 1 : 0, paused ? 1 : 0,
         dead ? 1 : 0, cameraMode, dialogCam ? 1 : 0, cutscene ? 1 : 0);
     if (g_lastMonitorSignature == signature)
         return;
@@ -534,12 +554,14 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
         npc->GetBodyStateModifierNames();
     char line[512];
     std::snprintf(line, sizeof(line),
-        "[%8.2fs] body=%s(%d) full=0x%X mods=%s | weapon=%d mob=%d inv=%d "
-        "talk=%d conv=%d dead=%d | cam=%s dcam=%d cut=%d\n",
+        "[%8.2fs] body=%s(%d) full=0x%X mods=%s | weapon=%d mob=%d "
+        "inv=%d invopen=%d talk=%d conv=%d menu=%d pause=%d dead=%d | "
+        "cam=%s dcam=%d cut=%d\n",
         (double)g_monitorElapsedSeconds, stateName.ToChar(), bodyState,
         (unsigned int)fullBodyState, modifierNames.ToChar(),
-        weaponMode, mobInteract ? 1 : 0, inventory ? 1 : 0, dialog ? 1 : 0,
-        conversationView ? 1 : 0, dead ? 1 : 0, cameraMode,
+        weaponMode, mobInteract ? 1 : 0, inventory ? 1 : 0,
+        inventoryOpen ? 1 : 0, dialog ? 1 : 0, conversationView ? 1 : 0,
+        menu ? 1 : 0, paused ? 1 : 0, dead ? 1 : 0, cameraMode,
         dialogCam ? 1 : 0, cutscene ? 1 : 0);
     WriteMonitorLine(line);
 }
@@ -603,10 +625,15 @@ static void UpdateViewInput(
     // GetBodyState already masks down to the state number.
     const int bodyState = npc->GetBodyState();
     const bool inDialog = DialogIsActive(npc);
-    const bool inInventory = npc->openinventory != 0 ||
-        bodyState == Gothic_II_Addon::BS_INVENTORY;
+    const bool inInventory = InventoryIsOpen(npc);
     const bool pickup = bodyState == Gothic_II_Addon::BS_TAKEITEM;
+    // The engine's pause is the same interface signal zMirrorWorld uses. For
+    // the view it means the opposite: inventory and dialogue screens pause the
+    // game, but the free look has to stay alive there.
+    const bool interfacePause = Gothic_II_Addon::ogame &&
+        Gothic_II_Addon::ogame->IsOnPause();
     const bool freeLookBlacklisted = !inDialog && !inInventory &&
+        !interfacePause &&
         (BodyStateIsLocomotion(bodyState) ||
          BodyStateIsCombat(bodyState) ||
          pickup);
@@ -1017,7 +1044,11 @@ static bool CanBindHeadCamera(
         return false;
     if (camera->camVob != hostVob || !camera->camVob)
         return false;
-    if (camera->target != Gothic_II_Addon::player)
+    // During a dialogue the engine can point the camera target at the NPC.
+    // The camera vob is still the player's, so the first-person view may stay
+    // attached; otherwise the whole conversation would freeze the view.
+    if (camera->target != Gothic_II_Addon::player &&
+        !DialogIsActive(Gothic_II_Addon::player))
         return false;
     if (camera->inCutsceneMode || camera->dialogCam != nullptr)
         return false;
