@@ -159,16 +159,13 @@ static bool InventoryIsOpen(Gothic_II_Addon::oCNpc* npc) {
 static bool DocumentIsOpen(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return false;
-    // Check active document / view-dialog modals on screen.
-    if (Gothic_II_Addon::zCViewDialog::GetCurrent() != nullptr)
-        return true;
-    // Check if the hero is holding/interacting with a document item (e.g. ItWr_*)
-    // while the view is paused/modal without a zCMenu.
     if (npc->interactItem != nullptr) {
         const int mainFlag = npc->interactItem->mainflag;
         if (mainFlag == Gothic_II_Addon::ITM_CAT_DOCS)
             return true;
     }
+    if (Gothic_II_Addon::ogame && Gothic_II_Addon::ogame->IsOnPause())
+        return true;
     return false;
 }
 
