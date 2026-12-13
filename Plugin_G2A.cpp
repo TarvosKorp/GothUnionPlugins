@@ -158,6 +158,25 @@ static bool DialogIsActive(Gothic_II_Addon::oCNpc* npc) {
     return false;
 }
 
+static void SyncDialogFreeYaw(bool dialogActive, float deltaTime) {
+    static bool wasDialogActive = false;
+    if (dialogActive || wasDialogActive) {
+        g_freeYawDegrees = 0.0f;
+        if (!dialogActive && wasDialogActive) {
+            g_freeYawSmoothed = 0.0f;
+        } else if (deltaTime > 0.0f) {
+            const float freeAlpha =
+                1.0f - std::exp(-deltaTime / kFreeYawSmoothTime);
+            g_freeYawSmoothed += (0.0f - g_freeYawSmoothed) * freeAlpha;
+            if (std::fabs(g_freeYawSmoothed) < 0.01f)
+                g_freeYawSmoothed = 0.0f;
+        } else {
+            g_freeYawSmoothed = 0.0f;
+        }
+    }
+    wasDialogActive = dialogActive;
+}
+
 static bool InventoryIsOpen(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return false;
@@ -176,9 +195,27 @@ static bool InventoryIsOpen(Gothic_II_Addon::oCNpc* npc) {
 // 2. The mouse cursor / zCView modal is active (zinput->GetMouseIdle() == 0 or
 //    oCDocumentManager::GetDocumentManager() has an active document, or the
 //    player's AI/turning is blocked by the document screen).
+static bool MapDocumentIsOpen() {
+    Gothic_II_Addon::oCDocumentManager& manager =
+        Gothic_II_Addon::oCDocumentManager::GetDocumentManager();
+    Gothic_II_Addon::zCListSort<Gothic_II_Addon::oCViewDocument>* node =
+        manager.ListDocuments;
+    for (int guard = 0; node && guard < 32; node = node->next, ++guard) {
+        Gothic_II_Addon::oCViewDocument* view = node->data;
+        if (!view)
+            continue;
+        const unsigned int vptr = *reinterpret_cast<const unsigned int*>(view);
+        if (vptr == 0x83BACC || vptr == 0x83BA9C || vptr == 0x83BAA4)
+            return true;
+    }
+    return false;
+}
+
 static bool DocumentIsOpen(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return false;
+    if (MapDocumentIsOpen())
+        return true;
     if (npc->interactItem != nullptr &&
         npc->interactItem->mainflag == Gothic_II_Addon::ITM_CAT_DOCS)
         return true;
@@ -348,10 +385,12 @@ static void __fastcall Hooked_oCAIHuman_PC_Turnings(
             }
 
             // Apply +30% horizontal turn sensitivity when standing still in
-            // normal body-coupled mode (not moving, not free-looking).
+            // normal body-coupled mode (not moving, not free-looking, and not
+            // viewing a map document where an external map plugin handles turning).
             if (!ViewIsPaused(npc) && !LookKeyDown() &&
                 g_playerSpeed <= kIdleSpeed &&
                 !DialogIsActive(npc) && !InventoryIsOpen(npc) &&
+                !MapDocumentIsOpen() &&
                 Gothic_II_Addon::zinput)
             {
                 float mx = 0.0f, my = 0.0f, mw = 0.0f;
@@ -556,6 +595,7 @@ static void UpdateViewInput(
 
     const bool inDialog = DialogIsActive(npc);
     const bool inInventory = InventoryIsOpen(npc);
+    SyncDialogFreeYaw(inDialog, deltaTime);
 
     // Detect when a document/book/map screen is open:
     // While in BS_STAND without menu, inventory, dialogue, or pause,
@@ -577,7 +617,12 @@ static void UpdateViewInput(
         g_documentScreenActive = false;
     }
 
+    const bool inMapView = MapDocumentIsOpen();
     const bool inDocument = DocumentIsOpen(npc);
+    if (inMapView) {
+        g_freeYawDegrees = 0.0f;
+        g_freeYawSmoothed = 0.0f;
+    }
 
     if (ViewIsPaused(npc)) {
         g_lookKeyState = 0.0f;
@@ -619,12 +664,12 @@ static void UpdateViewInput(
     // - Holding R at rest outside combat
     // Free look stays locked during combat (with sticky hold across hit frames)
     // or during normal locomotion/pickup.
-    const bool freeLookBlacklisted = inCombat ||
-        (!inDialog && !inInventory && !inDocument && !interfacePause &&
+    const bool freeLookBlacklisted = inDialog || inCombat ||
+        (!inInventory && !inDocument && !interfacePause &&
          (BodyStateIsLocomotion(bodyState) || pickup));
     const bool manualLook = LookKeyDown() && !moving && !inCombat &&
         !inDialog && !npc->IsDead();
-    const bool freeLook = g_lookWeight <= 0.0f &&
+    const bool freeLook = !inDialog && g_lookWeight <= 0.0f &&
         (manualLook || !freeLookBlacklisted);
 
     // Sensitivity rules:
