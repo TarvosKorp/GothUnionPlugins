@@ -9,7 +9,11 @@
 // Head: hidden only while this binding is active, re-hidden every frame (the
 // engine re-attaches the head visual on armor changes), restored otherwise.
 // Head attachments (helmet, jaws, anything under the head) are hidden the same
-// way.
+// way. In addition the native G2A soft-skin pass uses a per-draw spherical
+// triangle mask for integrated helmets. This is not a shader or a global clip.
+// Based on zFirstPerson 3eb352e. Optional INI keys in [zFirtsPerson]:
+// FPLateCamera=1, FPHeadRadius=19 (0 disables), FPHeadLift=7, FPHeadWeights=1.
+// FPAltHead=HEAD is tried only if BIP01 HEAD was not found.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -131,9 +135,10 @@ static float g_neckForwardMaximum = 15.0f;
 // made the view feel heavy.
 static const float kMillisecondsToSeconds = 0.001f;
 
-// Frame time is clamped by the same bound the engine uses for its own
-// interpolation, so a hitch or a debug pause cannot bend the damping curve.
-static const float kMaximumFrameTime = 0.05f;         // seconds
+// A 50 ms cap stretched all angular filters and overestimated speed below
+// 20 FPS. Keep real elapsed time through 4 FPS; still bound a long pause.
+// This is independent of the render-time positional fix.
+static const float kMaximumFrameTime = 0.25f;         // seconds
 
 // Damping time of the horizontal yaw direction, in seconds. Kept short: the
 // view must respond immediately, the jolts are fixed at the source and not by
@@ -472,8 +477,7 @@ static void OpenMonitorLog() {
         std::fprintf(g_monitorFile,
             "zFirstPerson state monitor\n"
             "path: %s\n"
-            "Home toggles the monitor. Lines are written only when the state "
-            "changes.\n",
+            "Home toggles the monitor. State changes and 0.5 s FP windows.\n",
             path);
         std::fflush(g_monitorFile);
     }
@@ -987,6 +991,12 @@ static void RefreshMobsiParentNodes(
 // the cached nodes when the model changes.
 static void UpdateHeadVisibility(bool hide, Gothic_II_Addon::oCNpc* npc) {
     Gothic_II_Addon::zCModel* model = npc ? npc->GetModel() : nullptr;
+    if (model && model == g_head.model && g_head.node) {
+        bool found = false;
+        for (int i = 0; i < model->nodeList.GetNum(); ++i)
+            if (model->nodeList[i] == g_head.node) { found = true; break; }
+        if (!found) ResetHeadState();
+    }
     if (model != g_head.model) {
         // The model changed or disappeared: the saved visual belongs to the old
         // model, so only drop the plugin's reference.
@@ -995,6 +1005,12 @@ static void UpdateHeadVisibility(bool hide, Gothic_II_Addon::oCNpc* npc) {
         if (model) {
             Gothic_II_Addon::zSTRING headName("BIP01 HEAD");
             g_head.node = model->SearchNode(headName);
+            // Optional exact alternate bone name for a transformed hero.
+            // Never pick a jaw, neck or root heuristically on unknown rigs.
+            if (!g_head.node && zoptions) {
+                zSTRING other = zoptions->ReadString("zFirtsPerson", "FPAltHead", "HEAD");
+                if (other.ToChar() && *other.ToChar()) g_head.node = model->SearchNode(other);
+            }
             Gothic_II_Addon::zSTRING rootName("BIP01");
             g_head.rootNode = model->SearchNode(rootName);
             Gothic_II_Addon::zSTRING helmetName("ZS_HELMET");
@@ -1052,7 +1068,8 @@ static bool CanBindHeadCamera(
         return false;
     if (camera->inCutsceneMode || camera->dialogCam != nullptr)
         return false;
-    if (std::strcmp(camera->curcammode.ToChar(), "CAMMODFIRSTPERSON") != 0)
+    const char* mode = camera->curcammode.ToChar();
+    if (!mode || std::strcmp(mode, "CAMMODFIRSTPERSON") != 0)
         return false;
     return true;
 }
@@ -1126,11 +1143,321 @@ static void UpdateBodyAlpha(bool bind, Gothic_II_Addon::oCNpc* npc) {
     }
 }
 
+// Render-time correction, G2A. Keep only the output of the input/yaw stage.
+// Do not integrate a velocity, replay the mouse, or run DoAI a second time.
+struct FpPose {
+    oCNpc* owner = nullptr;
+    zCVob* host = nullptr;
+    zMAT4 basis;
+    zVEC3 offset, sampledHead;
+};
+static FpPose g_fpPose;
+static bool g_fpLate = true;
+static float g_fpRadius = 19.0f;     // cm, zero disables both skin tests
+static float g_fpLift = 7.0f;        // cm along neck -> head, not camera up
+static bool g_fpHeadWeights = true;  // visors/horns outside the sphere
+
+// Aggregated over half-second windows to avoid disk writes on every draw.
+struct FpStats {
+    int frames = 0, bound = 0, bsp = 0, skins = 0, rejected = 0, allSkins = 0;
+    int faces = 0, cut = 0, byWeight = 0, ai = 0;
+    float ms = 0, head = 0, before = 0, view = 0, after = 0;
+    unsigned long started = 0;
+};
+static FpStats g_fpStats;
+static void FpPeak(float& peak, float sample) {
+    if (sample > peak) peak = sample;
+}
+static bool FpFinite(const zVEC3& v) {
+    return std::isfinite(v[VX]) && std::isfinite(v[VY]) && std::isfinite(v[VZ]);
+}
+static int FpNodeIndex(zCModel* model, zCModelNodeInst* node) {
+    if (model && node) {
+        for (int i = 0; i < model->nodeList.GetNum(); ++i)
+            if (model->nodeList[i] == node) return i;
+    }
+    return -1;
+}
+static bool FpBound(zCCamera& cam, oCNpc* npc) {
+    return npc && g_fpPose.owner == npc && player == npc && ogame &&
+        ogame->camera == &cam && g_fpPose.host && cam.connectedVob == g_fpPose.host &&
+        CanBindHeadCamera(zCAICamera::current, g_fpPose.host) &&
+        g_head.model && npc->GetModel() == g_head.model &&
+        FpNodeIndex(g_head.model, g_head.node) >= 0;
+}
+
+// World entry covers renderers that replace the BSP pass. At BSP entry the
+// world may have advanced its vobs or activated a different view since DoAI.
+// Re-read position, NOT the animated orientation. No accumulated correction.
+static void FpResample(zCCamera& cam, oCNpc* npc, bool atBsp) {
+    const zVEC3 head = npc->GetTrafoModelNodeToWorld(g_head.node).GetTranslation();
+    const zVEC3 eye = head + g_fpPose.offset;
+    if (!FpFinite(eye)) return;
+    zCVob* vob = g_fpPose.host;
+    const float gap = eye.Distance(vob->trafoObjToWorld.GetTranslation());
+    // A world point at the eye must transform to (0,0,0) in view space.
+    const float viewGap = atBsp ? (cam.trafoView * eye).Length() : 0.0f;
+    if (g_monitorEnabled) {
+        FpPeak(g_fpStats.head, head.Distance(g_fpPose.sampledHead));
+        FpPeak(g_fpStats.before, gap);
+        FpPeak(g_fpStats.view, viewGap);
+    }
+    if (!g_fpLate || cam.tremorToggle || vob->isInMovementMode != zCVob::zVOB_MOVE_MODE_NOTINBLOCK)
+        return;
+    zMAT4 desired = g_fpPose.basis;
+    desired.SetTranslation(eye);
+    if (gap > 0.02f) vob->SetTrafoObjToWorld(desired);
+    if (atBsp && (gap > 0.02f || viewGap > 0.05f)) {
+        // The view may already be cached. Use the SDK setters, not a write
+        // to camMatrix (which is the per-object world-view matrix).
+        cam.SetTransform(zCAM_TRAFO_VIEW, desired.InverseLinTrafo());
+        cam.Activate();
+        cam.SetUpFrustum();
+    }
+    if (g_monitorEnabled && atBsp)
+        FpPeak(g_fpStats.after, (cam.trafoView * eye).Length());
+}
+
+using FpBspFn = void(__fastcall*)(zCBspTree*, void*);
+static CInvoke<FpBspFn>* g_fpBspHook = nullptr;
+static void __fastcall FpBspRender(zCBspTree* tree, void* edx) {
+    if (g_nativeFirstPersonActive && ogame && ogame->camera &&
+        zCCamera::activeCam == ogame->camera && player && player->GetHomeWorld() &&
+        tree == &player->GetHomeWorld()->bspTree && FpBound(*ogame->camera, player)) {
+        if (g_monitorEnabled) ++g_fpStats.bsp;
+        FpResample(*ogame->camera, player, true);
+    }
+    static_cast<FpBspFn>(*g_fpBspHook)(tree, edx);
+}
+
+// zCMeshSoftSkin::RenderSoftSkin is a real MSVC x86 __fastcall member:
+// ECX=this, EDX=&context, then three stack arguments. No dummy EDX here!
+using FpSkinFn = int(__fastcall*)(zCMeshSoftSkin*, zTRenderContext&,
+    const zCArray<zMAT4*>&, zCRenderLightContainer*, float);
+static CInvoke<FpSkinFn>* g_fpSkinHook = nullptr;
+static_assert(sizeof(zCMeshSoftSkin::zTWeightEntry) == 17, "G2A packed weights");
+static_assert(sizeof(zTPMTriangle) == 6 && sizeof(int) == 4, "G2A mesh layout");
+
+// Points are relative to the sphere center in the SAME space as the palette.
+// Test the whole triangle: long edges and the interior of a visor can cross
+// the sphere even when all three vertices lie outside it.
+static bool FpEdgeHit(const zVEC3& a, const zVEC3& b, float r2) {
+    const zVEC3 ab = b - a;
+    const float d = ab.Length_Sqr();
+    const float t = -a.Dot(ab);
+    return t > 0.0f && t < d && (a + ab * zVEC3(t / d)).Length_Sqr() <= r2;
+}
+static bool FpSphereHit(const zVEC3& a, const zVEC3& b, const zVEC3& c, float r) {
+    for (int i = 0; i != 3; ++i) {
+        if ((a[i] > r && b[i] > r && c[i] > r) ||
+            (a[i] < -r && b[i] < -r && c[i] < -r)) return false;
+    }
+    const float r2 = r * r;
+    if (a.Length_Sqr() <= r2 || b.Length_Sqr() <= r2 || c.Length_Sqr() <= r2 ||
+        FpEdgeHit(a,b,r2) || FpEdgeHit(b,c,r2) || FpEdgeHit(c,a,r2)) return true;
+    const zVEC3 n = (b-a).Cross(c-a);
+    const float n2 = n.Length_Sqr(), plane = a.Dot(n);
+    return n2 > 1e-10f && plane * plane <= r2 * n2 &&
+        a.Cross(b).Dot(n) >= 0.0f && b.Cross(c).Dot(n) >= 0.0f &&
+        c.Cross(a).Dot(n) >= 0.0f;
+}
+
+struct FpVertex { zVEC3 p; float head; };
+struct FpSwap {
+    zCArrayAdapt<zTPMTriangle>* list;
+    zTPMTriangle* saved;
+    int count;
+    size_t first;
+};
+struct FpScratch {
+    std::vector<FpVertex> vertices;
+    std::vector<zTPMTriangle> indices;
+    std::vector<FpSwap> swaps;
+};
+static FpScratch g_fpScratch; // native G2A render thread; do not re-enter
+static bool g_fpBusy = false;
+
+static bool FpSkinPoints(zCMeshSoftSkin& skin, zCModel& model,
+    const zCArray<zMAT4*>& bones, FpScratch& tmp)
+{
+    const int n = skin.posList.GetNum(), count = bones.GetNum();
+    const int h = FpNodeIndex(&model, g_head.node);
+    if (n <= 0 || n > 65536 || !skin.vertWeightStream || !bones.GetArray() ||
+        h < 0 || h >= count || !bones[h]) return false;
+    zVEC3 center = bones[h]->GetTranslation();
+    const int parent = FpNodeIndex(&model, g_head.node->parentNode);
+    if (parent >= 0 && parent < count && bones[parent]) {
+        const zVEC3 axis = center - bones[parent]->GetTranslation();
+        const float len = axis.Length();
+        if (len > 0.01f) center += axis * zVEC3(g_fpLift / len);
+    }
+    if (!FpFinite(center)) return false;
+    const int limit = count < 256 ? count : 256;
+    bool headBone[256] = {};
+    for (int i = 0; i < limit && i < model.nodeList.GetNum(); ++i)
+        headBone[i] = IsHeadAttachmentNode(model.nodeList[i]);
+
+    // Per position: int32 influence count, then packed {float w,x,y,z; u8 id}.
+    // The SDK size query may walk the shared iterator. Preserve it before draw.
+    unsigned char* saved = skin.iterator;
+    int bytes = skin.GetVertWeightStreamSize();
+    skin.iterator = saved;
+    if (bytes < 4*n || bytes > 64*1024*1024) return false;
+    const unsigned char* p = skin.vertWeightStream;
+    tmp.vertices.resize(n);
+    for (int v = 0; v < n; ++v) {
+        if (bytes < 4) return false;
+        int num;
+        std::memcpy(&num, p, 4); p += 4; bytes -= 4;
+        if (num < 1 || num > 256 || num > bytes / 17) return false;
+        zVEC3 point(0.0f);
+        float head = 0.0f, total = 0.0f;
+        for (int j = 0; j < num; ++j, p += 17, bytes -= 17) {
+            float f[4];
+            std::memcpy(f, p, sizeof(f));
+            const int id = p[16];
+            if (id >= limit || id >= model.nodeList.GetNum() || !bones[id] ||
+                !(f[0] >= 0.0f && f[0] <= 1.001f)) return false;
+            const zVEC3 local(f[1], f[2], f[3]);
+            point += ((*bones[id]) * local - center) * zVEC3(f[0]);
+            if (headBone[id]) head += f[0];
+            total += f[0];
+        }
+        if (!(total > 0.001f) || !FpFinite(point)) return false;
+        tmp.vertices[v].p = point * zVEC3(1.0f / total);
+        tmp.vertices[v].head = head / total;
+    }
+    return true;
+}
+
+// Keep LOD order, counts, vertex updates, wedge maps and materials untouched.
+// Degenerate only the culled triangles in private index storage. Never write
+// into the original data pool, even if multiple NPCs wear the same armor.
+static bool FpBuildMask(zCMeshSoftSkin& skin, FpScratch& tmp) {
+    tmp.swaps.clear();
+    tmp.indices.clear();
+    if (!skin.subMeshList || skin.numSubMeshes < 1 || skin.numSubMeshes > 1024)
+        return false;
+    int cut = 0, byWeight = 0;
+    for (int s = 0; s < skin.numSubMeshes; ++s) {
+        auto& sub = skin.subMeshList[s];
+        const int nt = sub.triList.GetNum(), nw = sub.wedgeList.GetNum();
+        if (nt == 0) continue;
+        if (nt < 0 || nt > 1000000 || tmp.indices.size() + nt > 1000000u ||
+            nw < 1 || !sub.triList.GetArray() || !sub.wedgeList.GetArray()) return false;
+        const size_t start = tmp.indices.size();
+        const int oldCut = cut;
+        tmp.indices.resize(start + nt);
+        for (int t = 0; t < nt; ++t) {
+            zTPMTriangle& tri = tmp.indices[start + t];
+            tri = sub.triList[t];
+            const FpVertex* v[3];
+            for (int j = 0; j < 3; ++j) {
+                if (tri.wedge[j] >= nw) return false;
+                const size_t pos = sub.wedgeList[tri.wedge[j]].position;
+                if (pos >= tmp.vertices.size()) return false;
+                v[j] = &tmp.vertices[pos];
+            }
+            const bool rigidHead = g_fpHeadWeights && v[0]->head >= 0.5f &&
+                v[1]->head >= 0.5f && v[2]->head >= 0.5f;
+            if (rigidHead || FpSphereHit(v[0]->p, v[1]->p, v[2]->p, g_fpRadius)) {
+                tri.wedge[2] = tri.wedge[1] = tri.wedge[0];
+                ++cut;
+                if (rigidHead) ++byWeight;
+            }
+        }
+        if (cut != oldCut)
+            tmp.swaps.push_back({ &sub.triList, sub.triList.GetArray(), nt, start });
+    }
+    if (g_monitorEnabled) {
+        g_fpStats.cut += cut;
+        g_fpStats.byWeight += byWeight;
+        g_fpStats.faces += static_cast<int>(tmp.indices.size());
+    }
+    return true;
+}
+
+struct FpIndexScope {
+    FpScratch& tmp;
+    explicit FpIndexScope(FpScratch& storage) : tmp(storage) {
+        for (const FpSwap& item : tmp.swaps)
+            item.list->SetArray(tmp.indices.data() + item.first, item.count);
+    }
+    ~FpIndexScope() {
+        for (const FpSwap& item : tmp.swaps)
+            item.list->SetArray(item.saved, item.count);
+    }
+};
+struct FpBusyScope {
+    FpBusyScope() { g_fpBusy = true; }
+    ~FpBusyScope() { g_fpBusy = false; }
+};
+static int __fastcall FpDrawSkin(zCMeshSoftSkin* skin, zTRenderContext& ctx,
+    const zCArray<zMAT4*>& bones, zCRenderLightContainer* lights, float amount)
+{
+    const FpSkinFn draw = static_cast<FpSkinFn>(*g_fpSkinHook);
+    if (g_monitorEnabled) ++g_fpStats.allSkins;
+    if (g_fpBusy || !skin || !player || ctx.vob != player || !ctx.cam ||
+        !g_nativeFirstPersonActive || !FpBound(*ctx.cam, player) ||
+        (ctx.world && ctx.world != player->GetHomeWorld()))
+        return draw(skin, ctx, bones, lights, amount);
+    if (g_monitorEnabled) ++g_fpStats.skins;
+    FpBusyScope busy;
+    FpScratch& tmp = g_fpScratch;
+    bool ok = false;
+    try {
+        ok = FpSkinPoints(*skin, *g_head.model, bones, tmp) && FpBuildMask(*skin, tmp);
+    } catch (...) { ok = false; } // allocation failure; nothing installed yet
+    if (!ok) {
+        if (g_monitorEnabled) ++g_fpStats.rejected;
+        return draw(skin, ctx, bones, lights, amount);
+    }
+    FpIndexScope mask(tmp);
+    return draw(skin, ctx, bones, lights, amount);
+}
+
+template<class Fn>
+static void FpAttach(CInvoke<Fn>*& hook, uintptr_t addr, Fn replacement) {
+    hook = new CInvoke<Fn>(reinterpret_cast<void*>(addr),
+        reinterpret_cast<void*>(replacement), IVK_NORMAL);
+    if (!CCallBack::IsHooked(const_cast<THookInfo&>(hook->GetHookInfo()))) {
+        delete hook;
+        hook = nullptr;
+    }
+}
+static void FpInstall() {
+    // G2A Names_G2A.hpp: zCBspTree::Render and zCMeshSoftSkin::RenderSoftSkin.
+    if (g_fpLate) FpAttach(g_fpBspHook, 0x00530080u, &FpBspRender);
+    if (g_fpRadius > 0) FpAttach(g_fpSkinHook, 0x005CEEA0u, &FpDrawSkin);
+    char line[224];
+    std::snprintf(line, sizeof(line),
+        "[FP] late=%d bspHook=%d skinHook=%d radius=%.1f lift=%.1f weights=%d\n",
+        int(g_fpLate), int(g_fpBspHook != nullptr), int(g_fpSkinHook != nullptr),
+        g_fpRadius, g_fpLift, int(g_fpHeadWeights));
+    WriteMonitorLine(line);
+}
+static void FpReport() {
+    FpStats& st = g_fpStats;
+    if (!g_monitorEnabled) { st = FpStats(); return; }
+    const unsigned long now = ::GetTickCount();
+    if (!st.started) st.started = now;
+    if (now - st.started < 500) return;
+    char line[384];
+    std::snprintf(line, sizeof(line),
+        "[FP] msMax=%.1f ai=%d frames=%d bound=%d bsp=%d headDeltaMax=%.2f "
+        "vobErrMax=%.2f viewErrMax=%.2f postErrMax=%.2f "
+        "allSkins=%d skins=%d rejected=%d cut=%d/%d byWeight=%d\n",
+        st.ms, st.ai, st.frames, st.bound, st.bsp, st.head, st.before,
+        st.view, st.after, st.allSkins, st.skins, st.rejected, st.cut, st.faces, st.byWeight);
+    WriteMonitorLine(line);
+    st = FpStats(); st.started = now;
+}
+
 // Whatever the engine does to the visual during the frame, it is undone right
 // before the world renders, and the values are put back right after the call,
 // so the engine keeps seeing its own state and the savegames stay clean.
 // zCWorld::Render is a plain non-virtual method, so its address is stable and
-// it is the last thing that touches the vobs before they are drawn.
+// it surrounds the world pass; the BSP hook checks the actual view later.
 using WorldRenderFunction =
     void(__fastcall*)(Gothic_II_Addon::zCWorld*, void*, Gothic_II_Addon::zCCamera&);
 static CInvoke<WorldRenderFunction>* g_worldRenderHook = nullptr;
@@ -1150,7 +1477,20 @@ static void __fastcall Hooked_zCWorld_Render(
         return;
 
     Gothic_II_Addon::oCNpc* npc = Gothic_II_Addon::player;
-    if (!g_nativeFirstPersonActive || !npc) {
+    if (!g_nativeFirstPersonActive || !npc || !ogame || &camera != ogame->camera ||
+        self != npc->GetHomeWorld()) {
+        original(self, ignoredEdx, camera);
+        return;
+    }
+    if (g_monitorEnabled) {
+        ++g_fpStats.frames;
+        if (ztimer) FpPeak(g_fpStats.ms, ztimer->frameTimeFloat);
+    }
+    if (FpBound(camera, npc)) {
+        if (g_monitorEnabled) ++g_fpStats.bound;
+        FpResample(camera, npc, false);
+    }
+    if (!CanBindHeadCamera(zCAICamera::current, camera.connectedVob)) {
         original(self, ignoredEdx, camera);
         return;
     }
@@ -1164,10 +1504,11 @@ static void __fastcall Hooked_zCWorld_Render(
 
     ForceBodyVisible(npc);
     original(self, ignoredEdx, camera);
+    if (player != npc) return;
     npc->showVisual = showVisual;
     npc->visualAlphaEnabled = alphaEnabled ? 1 : 0;
     npc->visualAlpha = alpha;
-    if (model) {
+    if (model && model == npc->GetModel()) {
         model->isVisible = modelVisible;
         model->m_bDrawHandVisualsOnly = handsOnly;
     }
@@ -1298,6 +1639,8 @@ static void ApplyHeadCamera(
     Gothic_II_Addon::zCVob* hostVob)
 {
     Gothic_II_Addon::oCNpc* npc = Gothic_II_Addon::player;
+    if (camera != zCAICamera::current) return;
+    g_fpPose.owner = nullptr;
     const bool bind = CanBindHeadCamera(camera, hostVob);
 
     UpdateHeadVisibility(bind, npc);
@@ -1452,10 +1795,18 @@ static void ApplyHeadCamera(
     const Gothic_II_Addon::zVEC3 eyePos =
         basePos + forward * Gothic_II_Addon::zVEC3(forwardDistance);
 
+    if (!FpFinite(eyePos) || !FpFinite(at) || !FpFinite(up)) return;
     cameraWorld.SetRightVector(right);
     cameraWorld.SetUpVector(up);
     cameraWorld.SetAtVector(at);
     cameraWorld.SetTranslation(eyePos);
+    g_fpPose.owner = npc;
+    g_fpPose.host = camVob;
+    g_fpPose.basis = cameraWorld;
+    g_fpPose.sampledHead = headPos;
+    g_fpPose.offset = zVEC3(0.0f, g_cameraHeightOffset, 0.0f) +
+        forward * zVEC3(forwardDistance);
+    if (g_monitorEnabled) ++g_fpStats.ai;
     camVob->SetTrafoObjToWorld(cameraWorld);
 }
 
@@ -1499,6 +1850,7 @@ static void InstallRenderHook() {
     if (g_worldRenderHook || g_renderHookTried)
         return;
     g_renderHookTried = true;
+    FpInstall();
 
     // A bare address is a valid TInstance (it holds a void32).
     g_worldRenderHook = new CInvoke<WorldRenderFunction>(
@@ -1508,6 +1860,7 @@ static void InstallRenderHook() {
     if (!CCallBack::IsHooked(const_cast<THookInfo&>(g_worldRenderHook->GetHookInfo()))) {
         delete g_worldRenderHook;
         g_worldRenderHook = nullptr;
+        WriteMonitorLine("[FP] World::Render hook unavailable\n");
     }
 }
 
@@ -1529,7 +1882,15 @@ static void SetNativeFirstPerson(bool enabled) {
 
     g_pitchDegrees = 0.0f;
     ResetViewState();
+    g_fpPose = FpPose();
+    g_yawValid = false;
     g_nativeFirstPersonActive = enabled;
+    if (!enabled) {
+        UpdateHeadVisibility(false, player);
+        UpdateBodyAlpha(false, player);
+        RestoreFov();
+        RestoreNearClip();
+    }
 }
 
 // Slider options. The engine stores a slider position as index / count (0..1)
@@ -1629,6 +1990,10 @@ int Change_XRotationMobParent(Gothic_II_Addon::zCOptionEntry& entry) {
 // On a new game / a load the state of the previous world is invalid: the yaw
 // filter must snap instead of gliding from the old direction.
 static void ResetLoadState() {
+    g_fpPose = FpPose();
+    g_fpStats = FpStats();
+    g_bodyAlpha = BodyAlphaState();
+    g_yawValid = false;
     g_nativeFirstPersonActive = false;
     g_pitchDegrees = 0.0f;
     ResetViewState();
@@ -1653,6 +2018,13 @@ void Game_Init() {
     options->InsertChangeHandler("zFirtsPerson", "XBipRotation", Change_XBipRotation);
     options->InsertChangeHandler("zFirtsPerson", "XRotationMobParent", Change_XRotationMobParent);
 
+    // Physical centimeters, NOT the normalized menu slider format.
+    g_fpLate = options->ReadInt("zFirtsPerson", "FPLateCamera", 1) != 0;
+    g_fpHeadWeights = options->ReadInt("zFirtsPerson", "FPHeadWeights", 1) != 0;
+    const int radiusCm = options->ReadInt("zFirtsPerson", "FPHeadRadius", 19);
+    const int liftCm = options->ReadInt("zFirtsPerson", "FPHeadLift", 7);
+    g_fpRadius = float(radiusCm < 0 ? 0 : (radiusCm > 80 ? 80 : radiusCm));
+    g_fpLift = float(liftCm < -40 ? -40 : (liftCm > 40 ? 40 : liftCm));
     g_pluginEnabled = options->ReadInt("zFirtsPerson", "Enabled", 1) != 0;
     g_cameraHeightOffset = LoadSlider("kCameraHeightOffset", kHeightSpec);
     g_neckForwardMaximum = LoadSlider("kNeckForwardMaximum", kNeckSpec);
@@ -1685,6 +2057,7 @@ void Game_Loop() {
     // keeps the sampler away from the main menu, where there is no player.
     g_monitorElapsedSeconds += FrameDeltaTime();
     UpdateMonitorToggle();
+    FpReport();
     if (Gothic_II_Addon::ogame && Gothic_II_Addon::ogame->GetGameWorld())
         MonitorLogFrame(Gothic_II_Addon::player);
 
