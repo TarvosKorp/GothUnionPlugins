@@ -273,14 +273,10 @@ static bool PlayerIsInCombat(Gothic_II_Addon::oCNpc* npc, float deltaTime) {
     const int weaponMode = npc->GetWeaponMode();
     const int bodyState = npc->GetBodyState();
     const int fullBodyState = npc->GetFullBodyState();
-    Gothic_II_Addon::oCAniCtrl_Human* anictrl = npc->GetAnictrl();
-    const int aniWeaponMode = anictrl ? anictrl->weaponMode : 0;
 
-    // Check weapon mode on both NPC and AniCtrl, plus combat body states and
-    // BS_FLAG_INTERRUPTABLE / weapon modifier bits in fullBodyState.
+    // Check NPC weapon mode, combat body states, and weapon/combat bits in fullBodyState.
     const bool activeCombat =
         weaponMode != Gothic_II_Addon::NPC_WEAPON_NONE ||
-        aniWeaponMode != Gothic_II_Addon::NPC_WEAPON_NONE ||
         BodyStateIsCombat(bodyState) ||
         BodyStateIsCombat(fullBodyState & 0x7F);
 
