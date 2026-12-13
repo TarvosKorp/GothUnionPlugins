@@ -441,6 +441,11 @@ static void InstallInputHooks() {
 static void ResetViewState() {
     g_freeYawDegrees = 0.0f;
     g_freeYawSmoothed = 0.0f;
+    g_dialogYawTarget = 0.0f;
+    g_dialogYawSmoothed = 0.0f;
+    g_dialogPitchTarget = 0.0f;
+    g_dialogPitchSmoothed = 0.0f;
+    g_wasInDialog = false;
     g_lookWeight = 0.0f;
     g_lastPlayerPositionValid = false;
     g_speedReleaseSeconds = kMoveHoldSeconds;
@@ -596,6 +601,11 @@ static void UpdateViewInput(
     const bool inDialog = DialogIsActive(npc);
     const bool inInventory = InventoryIsOpen(npc);
     SyncDialogFreeYaw(inDialog, deltaTime);
+    UpdateDialogCameraState(npc, inDialog, deltaTime);
+    if (inDialog) {
+        g_lookWeight = 0.0f;
+        return;
+    }
 
     // Detect when a document/book/map screen is open:
     // While in BS_STAND without menu, inventory, dialogue, or pause,
@@ -797,10 +807,15 @@ static void UpdateFov(bool apply) {
         g_fov.camera = camera;
     }
 
+    const bool inDialogZoom = apply && Gothic_II_Addon::player &&
+        DialogIsActive(Gothic_II_Addon::player);
     const float width = camera->vpData.xdimFloat;
     const float height = camera->vpData.ydimFloat;
     const float aspect = (width > 0.0f && height > 0.0f) ? width / height : 4.0f / 3.0f;
-    const float targetH = g_horizontalFovDegrees;
+    const float baseH = inDialogZoom
+        ? (g_horizontalFovDegrees / kDialogZoomFactor)
+        : g_horizontalFovDegrees;
+    const float targetH = baseH < 5.0f ? 5.0f : baseH;
     const float targetV = 2.0f *
         std::atan(std::tan(targetH * 0.5f * kPiValue / 180.0f) / aspect) *
         180.0f / kPiValue;
@@ -1428,12 +1443,6 @@ static void __fastcall Hooked_zCWorld_Render(
     }
 }
 
-// Low-pass state of the horizontal yaw direction.
-static bool g_yawValid = false;
-static float g_yawX = 0.0f;
-static float g_yawZ = 0.0f;
-static float g_yawInfluence = g_yawInfluenceMovement;
-
 static float YawInfluenceTarget(Gothic_II_Addon::oCNpc* npc) {
     if (npc->interactMob)
         return kYawInfluenceMobsi;
@@ -1513,6 +1522,116 @@ static void FinishCameraLeadIn(Gothic_II_Addon::zCAICamera* camera) {
         camera->veloTrans = kFinishLeadInVelocity;
     if (camera->veloRot < kFinishLeadInVelocity)
         camera->veloRot = kFinishLeadInVelocity;
+}
+
+// Low-pass state of the horizontal yaw direction.
+static bool g_yawValid = false;
+static float g_yawX = 0.0f;
+static float g_yawZ = 0.0f;
+static float g_yawInfluence = g_yawInfluenceMovement;
+
+// ---------------------------------------------------------------------------
+// Dedicated Dialog Camera & Rotation State (isolated from normal FP & free-look)
+// ---------------------------------------------------------------------------
+static const float kDialogSensitivityScale = 0.5f;
+static const float kDialogMaxAngleDegrees = 50.0f;
+static const float kDialogSmoothTime = 0.14f;
+static const float kDialogZoomFactor = 2.0f;
+
+static float g_dialogYawTarget = 0.0f;
+static float g_dialogYawSmoothed = 0.0f;
+static float g_dialogPitchTarget = 0.0f;
+static float g_dialogPitchSmoothed = 0.0f;
+static bool g_wasInDialog = false;
+
+static Gothic_II_Addon::oCNpc* GetDialogPartner(Gothic_II_Addon::oCNpc* npc) {
+    if (!npc)
+        return nullptr;
+    Gothic_II_Addon::oCNpc* partner = npc->GetTalkingWith();
+    if (partner && partner != npc)
+        return partner;
+    return nullptr;
+}
+
+static bool GetNpcHeadWorldPosition(
+    Gothic_II_Addon::oCNpc* targetNpc,
+    Gothic_II_Addon::zVEC3& outHeadPos)
+{
+    if (!targetNpc)
+        return false;
+    Gothic_II_Addon::zCModel* model = targetNpc->GetModel();
+    if (model) {
+        Gothic_II_Addon::zSTRING headName("BIP01 HEAD");
+        Gothic_II_Addon::zCModelNodeInst* headNode = model->SearchNode(headName);
+        if (!headNode) {
+            Gothic_II_Addon::zSTRING altName("HEAD");
+            headNode = model->SearchNode(altName);
+        }
+        if (headNode) {
+            outHeadPos = targetNpc->GetTrafoModelNodeToWorld(headNode).GetTranslation();
+            return true;
+        }
+    }
+    const Gothic_II_Addon::zVEC3 pos = targetNpc->GetPositionWorld();
+    outHeadPos = pos + Gothic_II_Addon::zVEC3(0.0f, 165.0f, 0.0f);
+    return true;
+}
+
+static void UpdateDialogCameraState(
+    Gothic_II_Addon::oCNpc* npc,
+    bool inDialog,
+    float deltaTime)
+{
+    if (inDialog) {
+        if (!g_wasInDialog) {
+            g_dialogYawTarget = 0.0f;
+            g_dialogYawSmoothed = 0.0f;
+            g_dialogPitchTarget = 0.0f;
+            g_dialogPitchSmoothed = 0.0f;
+            // Ensure normal free-look state cannot carry over into or out of dialog.
+            g_freeYawDegrees = 0.0f;
+            g_freeYawSmoothed = 0.0f;
+            g_lookWeight = 0.0f;
+        }
+
+        if (Gothic_II_Addon::zinput && !MenuOwnsMouse()) {
+            float mx = 0.0f, my = 0.0f, mw = 0.0f;
+            Gothic_II_Addon::zinput->GetMousePos(mx, my, mw);
+            const float stepScale = kMouseDegreesPerUnit * kDialogSensitivityScale;
+
+            float nextYaw = g_dialogYawTarget - mx * stepScale;
+            if (nextYaw < -kDialogMaxAngleDegrees) nextYaw = -kDialogMaxAngleDegrees;
+            if (nextYaw > kDialogMaxAngleDegrees) nextYaw = kDialogMaxAngleDegrees;
+            g_dialogYawTarget = nextYaw;
+
+            float nextPitch = g_dialogPitchTarget + my * stepScale;
+            if (nextPitch < -kDialogMaxAngleDegrees) nextPitch = -kDialogMaxAngleDegrees;
+            if (nextPitch > kDialogMaxAngleDegrees) nextPitch = kDialogMaxAngleDegrees;
+            g_dialogPitchTarget = nextPitch;
+        }
+
+        if (deltaTime <= 0.0f) {
+            g_dialogYawSmoothed = g_dialogYawTarget;
+            g_dialogPitchSmoothed = g_dialogPitchTarget;
+        } else {
+            const float alpha = 1.0f - std::exp(-deltaTime / kDialogSmoothTime);
+            g_dialogYawSmoothed += (g_dialogYawTarget - g_dialogYawSmoothed) * alpha;
+            g_dialogPitchSmoothed += (g_dialogPitchTarget - g_dialogPitchSmoothed) * alpha;
+        }
+        g_wasInDialog = true;
+    } else if (g_wasInDialog) {
+        // Cleanly reset all dialog & free-look state on dialog exit so normal
+        // first-person camera, R lookback, and turning work immediately.
+        g_dialogYawTarget = 0.0f;
+        g_dialogYawSmoothed = 0.0f;
+        g_dialogPitchTarget = 0.0f;
+        g_dialogPitchSmoothed = 0.0f;
+        g_freeYawDegrees = 0.0f;
+        g_freeYawSmoothed = 0.0f;
+        g_lookWeight = 0.0f;
+        g_yawValid = false;
+        g_wasInDialog = false;
+    }
 }
 
 static void ApplyHeadCamera(
@@ -1613,38 +1732,113 @@ static void ApplyHeadCamera(
     forward = Gothic_II_Addon::zVEC3(
         g_yawX / smoothedLen, 0.0f, g_yawZ / smoothedLen);
 
-    const float viewYawDegrees =
-        g_freeYawSmoothed + kLookBackYawDegrees * g_lookWeight;
-    if (viewYawDegrees != 0.0f) {
-        const float turn = viewYawDegrees * kPiValue / 180.0f;
-        const float turnCs = std::cos(turn);
-        const float turnSn = std::sin(turn);
-        forward = Gothic_II_Addon::zVEC3(
-            forward[VX] * turnCs - forward[VZ] * turnSn,
-            0.0f,
-            forward[VX] * turnSn + forward[VZ] * turnCs);
-    }
-
-    Gothic_II_Addon::zVEC3 right(forward[VZ], 0.0f, -forward[VX]);
-
-    const float radians = g_pitchDegrees * kPiValue / 180.0f;
-    const float cs = std::cos(radians);
-    const float sn = std::sin(radians);
-    Gothic_II_Addon::zVEC3 at(
-        forward[VX] * cs,
-        -sn,
-        forward[VZ] * cs);
-    Gothic_II_Addon::zVEC3 up(
-        forward[VX] * sn,
-        cs,
-        forward[VZ] * sn);
-
-    const float forwardDistance =
-        g_cameraForwardOffset + g_neckForwardMaximum * ComputeNeckFactor() +
-        kLookBackBackwardOffset * g_lookWeight;
+    const bool inDialogNow = DialogIsActive(npc);
     const Gothic_II_Addon::zVEC3 basePos = ComputeCameraBasePosition(headPos);
-    const Gothic_II_Addon::zVEC3 eyePos =
-        basePos + forward * Gothic_II_Addon::zVEC3(forwardDistance);
+    const float forwardDistance = inDialogNow
+        ? g_cameraForwardOffset
+        : (g_cameraForwardOffset + g_neckForwardMaximum * ComputeNeckFactor() +
+           kLookBackBackwardOffset * g_lookWeight);
+
+    Gothic_II_Addon::zVEC3 eyePos;
+    Gothic_II_Addon::zVEC3 at;
+    Gothic_II_Addon::zVEC3 up;
+    Gothic_II_Addon::zVEC3 right;
+
+    if (inDialogNow) {
+        Gothic_II_Addon::oCNpc* partner = GetDialogPartner(npc);
+        Gothic_II_Addon::zVEC3 partnerHead;
+        Gothic_II_Addon::zVEC3 aimDir = forward;
+        if (partner && GetNpcHeadWorldPosition(partner, partnerHead)) {
+            const Gothic_II_Addon::zVEC3 toPartnerHead = partnerHead - basePos;
+            const float dist = std::sqrt(
+                toPartnerHead[VX] * toPartnerHead[VX] +
+                toPartnerHead[VY] * toPartnerHead[VY] +
+                toPartnerHead[VZ] * toPartnerHead[VZ]);
+            if (dist > 1e-4f) {
+                aimDir = Gothic_II_Addon::zVEC3(
+                    toPartnerHead[VX] / dist,
+                    toPartnerHead[VY] / dist,
+                    toPartnerHead[VZ] / dist);
+            }
+        }
+
+        // Apply dialog yaw around world up, then dialog pitch around local right.
+        const float dYawRad = g_dialogYawSmoothed * kPiValue / 180.0f;
+        const float dyCs = std::cos(dYawRad);
+        const float dySn = std::sin(dYawRad);
+        Gothic_II_Addon::zVEC3 yawedDir(
+            aimDir[VX] * dyCs - aimDir[VZ] * dySn,
+            aimDir[VY],
+            aimDir[VX] * dySn + aimDir[VZ] * dyCs);
+
+        Gothic_II_Addon::zVEC3 horizYaw(yawedDir[VX], 0.0f, yawedDir[VZ]);
+        const float hLen = std::sqrt(
+            horizYaw[VX] * horizYaw[VX] + horizYaw[VZ] * horizYaw[VZ]);
+        if (hLen > 1e-5f) {
+            horizYaw[VX] /= hLen;
+            horizYaw[VZ] /= hLen;
+        } else {
+            horizYaw = forward;
+        }
+        right = Gothic_II_Addon::zVEC3(horizYaw[VZ], 0.0f, -horizYaw[VX]);
+
+        const float dPitchRad = g_dialogPitchSmoothed * kPiValue / 180.0f;
+        const float dpCs = std::cos(dPitchRad);
+        const float dpSn = std::sin(dPitchRad);
+        // Pitch down when g_dialogPitchSmoothed > 0 (matching mouseY convention).
+        at = Gothic_II_Addon::zVEC3(
+            yawedDir[VX] * dpCs,
+            yawedDir[VY] * dpCs - dpSn,
+            yawedDir[VZ] * dpCs);
+        const float atLen = std::sqrt(at[VX] * at[VX] + at[VY] * at[VY] + at[VZ] * at[VZ]);
+        if (atLen > 1e-5f) {
+            at[VX] /= atLen;
+            at[VY] /= atLen;
+            at[VZ] /= atLen;
+        }
+        up = Gothic_II_Addon::zVEC3(
+            right[VY] * at[VZ] - right[VZ] * at[VY],
+            right[VZ] * at[VX] - right[VX] * at[VZ],
+            right[VX] * at[VY] - right[VY] * at[VX]);
+        const float upLen = std::sqrt(up[VX] * up[VX] + up[VY] * up[VY] + up[VZ] * up[VZ]);
+        if (upLen > 1e-5f) {
+            up[VX] /= upLen;
+            up[VY] /= upLen;
+            up[VZ] /= upLen;
+        }
+
+        eyePos = basePos + horizYaw * Gothic_II_Addon::zVEC3(forwardDistance);
+        forward = horizYaw;
+    } else {
+        const float viewYawDegrees =
+            g_freeYawSmoothed + kLookBackYawDegrees * g_lookWeight;
+        if (viewYawDegrees != 0.0f) {
+            const float turn = viewYawDegrees * kPiValue / 180.0f;
+            const float turnCs = std::cos(turn);
+            const float turnSn = std::sin(turn);
+            forward = Gothic_II_Addon::zVEC3(
+                forward[VX] * turnCs - forward[VZ] * turnSn,
+                0.0f,
+                forward[VX] * turnSn + forward[VZ] * turnCs);
+        }
+
+        right = Gothic_II_Addon::zVEC3(forward[VZ], 0.0f, -forward[VX]);
+
+        const float radians = g_pitchDegrees * kPiValue / 180.0f;
+        const float cs = std::cos(radians);
+        const float sn = std::sin(radians);
+        at = Gothic_II_Addon::zVEC3(
+            forward[VX] * cs,
+            -sn,
+            forward[VZ] * cs);
+        up = Gothic_II_Addon::zVEC3(
+            forward[VX] * sn,
+            cs,
+            forward[VZ] * sn);
+
+        eyePos =
+            basePos + forward * Gothic_II_Addon::zVEC3(forwardDistance);
+    }
 
     if (!FpFinite(eyePos) || !FpFinite(at) || !FpFinite(up)) return;
     cameraWorld.SetRightVector(right);
