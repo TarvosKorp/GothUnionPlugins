@@ -7,8 +7,9 @@
 // poses; pitch is driven by the mouse and clamped. The player's body is kept
 // opaque while the head camera is active.
 // Head & Helmet: clipped smoothly during the player's model render via a
-// head-bone-anchored clipping plane + per-hero nearClipZ override (compatible
-// with both DX7 and GD3D11), plus node/attachment hiding for discrete meshes.
+// head-bone-anchored clipping plane (via IDirect3DDevice7 in DX7 and
+// zrenderer->SetRenderState in GD3D11) + per-hero nearClipZ override, plus
+// node/attachment hiding for discrete meshes.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -545,6 +546,54 @@ static void SetNearClip(Gothic_II_Addon::zCCamera* camera, float z) {
     camera->nearClipZ = z;
     camera->UpdateProjectionMatrix();
     camera->SetUpFrustum();
+}
+
+// ---------------------------------------------------------------------------
+// Hardware D3D7 User Clip Plane helper (via zCRnd_D3D::xd3d_pd3dDevice7)
+// ---------------------------------------------------------------------------
+// zCRenderer itself does not declare SetClipPlane in ZenGin headers, so we
+// program IDirect3DDevice7 directly when running on the native DX7 renderer
+// (and gracefully skip if running under GD3D11, where xd3d_pd3dDevice7 is null
+// or absent — GD3D11 still uses the per-hero nearClipZ override below).
+struct IDirect3DDevice7_ClipVtbl {
+    void* methods[35];
+    // Slot 18: SetRenderState(DWORD state, DWORD value)
+    // Slot 32: SetClipPlane(DWORD index, float* planeEquation)
+};
+
+static bool ApplyD3D7UserClipPlane(const float planeEq[4], bool enable) {
+    Gothic_II_Addon::zCRenderer* rnd = Gothic_II_Addon::zrenderer;
+    if (!rnd)
+        return false;
+    // In Gothic II Addon (zCRnd_D3D), xd3d_pd3dDevice7 is stored at offset 0x0C
+    // (immediately after vptr, polyDrawMode, and xd3d_pd3d7). Verify pointer
+    // safety before calling COM vtable slots.
+    uintptr_t* rawRnd = reinterpret_cast<uintptr_t*>(rnd);
+    void* d3dDevice7 = reinterpret_cast<void*>(rawRnd[3]); // offset 0x0C
+    if (!d3dDevice7 || IsBadReadPtr(d3dDevice7, sizeof(void*)))
+        return false;
+    void** vtbl = *reinterpret_cast<void***>(d3dDevice7);
+    if (!vtbl || IsBadReadPtr(vtbl, sizeof(void*) * 34))
+        return false;
+
+    using SetRenderStateFn = long(__stdcall*)(void*, unsigned long, unsigned long);
+    using SetClipPlaneFn = long(__stdcall*)(void*, unsigned long, const float*);
+
+    SetRenderStateFn setRenderState = reinterpret_cast<SetRenderStateFn>(vtbl[18]);
+    SetClipPlaneFn setClipPlane = reinterpret_cast<SetClipPlaneFn>(vtbl[32]);
+    if (!setRenderState || !setClipPlane)
+        return false;
+
+    // D3DRS_CLIPPLANEENABLE = 152, D3DCLIPPLANE0 = 1
+    if (enable && planeEq) {
+        if (setClipPlane(d3dDevice7, 0, planeEq) != 0)
+            return false;
+        setRenderState(d3dDevice7, 152, 1);
+    }
+    else {
+        setRenderState(d3dDevice7, 152, 0);
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,12 +1251,13 @@ static void InstallDoAIHook() {
 // ---------------------------------------------------------------------------
 // Cuts away helmets, hoods, collars and beast heads smoothly without jagged
 // polygon deletion:
-// 1. Anchors a head-bone clipping plane (via zrenderer->SetClipPlane) at the
-//    base of the head/neck in BIP01 HEAD space so tilting forward in combat
-//    stances never brings the helmet dome into view.
+// 1. Anchors a head-bone clipping plane (via IDirect3DDevice7::SetClipPlane on
+//    DX7) at the base of the head/neck in BIP01 HEAD space so tilting forward in
+//    combat stances never brings the helmet dome into view.
 // 2. Temporarily raises camera->nearClipZ ONLY for the duration of drawing the
 //    hero's own model (controlled by kNearClipZ slider in Plugin.d), slicing
-//    any protruding visor/snout cleanly while leaving world walls & items untouched.
+//    any protruding visor/snout cleanly in both DX7 and GD3D11 while leaving
+//    world walls & items completely untouched.
 using ModelRenderFunction =
     int(__fastcall*)(Gothic_II_Addon::zCModel*, void*, Gothic_II_Addon::zTRenderContext&);
 static CInvoke<ModelRenderFunction>* g_modelRenderHook = nullptr;
@@ -1241,7 +1291,6 @@ static int __fastcall Hooked_zCModel_Render(
 
     Gothic_II_Addon::zCCamera* cam = renderContext.cam ? renderContext.cam :
         (Gothic_II_Addon::ogame ? Gothic_II_Addon::ogame->camera : nullptr);
-    Gothic_II_Addon::zCRenderer* rnd = Gothic_II_Addon::zrenderer;
 
     float savedNearClip = 0.0f;
     bool modifiedNearClip = false;
@@ -1254,13 +1303,10 @@ static int __fastcall Hooked_zCModel_Render(
     // Head-bone anchored clip plane: slices everything above the neck/chin
     // plane in BIP01 HEAD local space regardless of body lean.
     bool enabledUserClip = false;
-    if (rnd && g_head.node) {
+    if (g_head.node) {
         const Gothic_II_Addon::zMAT4 headWorld =
             npc->GetTrafoModelNodeToWorld(g_head.node);
         const Gothic_II_Addon::zVEC3 headOrigin = headWorld.GetTranslation();
-        // In ZenGin character rigs, BIP01 HEAD's local +X (right vector) runs
-        // upward along the neck-to-crown axis, while world +Y is general up.
-        // Blend head bone axis with world up for stable neck cut orientation.
         Gothic_II_Addon::zVEC3 headUp = headWorld.GetRightVector();
         if (headUp[VY] < 0.0f) {
             headUp[VX] = -headUp[VX];
@@ -1276,8 +1322,6 @@ static int __fastcall Hooked_zCModel_Render(
             headUp[VY] /= len;
             headUp[VZ] /= len;
 
-            // Place the cut plane slightly below the head pivot (chin/collar line)
-            // and keep the half-space below the plane (normal pointing downward).
             const Gothic_II_Addon::zVEC3 planePoint =
                 headOrigin - headUp * 4.0f;
             const Gothic_II_Addon::zVEC3 keepNormal(
@@ -1287,19 +1331,17 @@ static int __fastcall Hooked_zCModel_Render(
                 keepNormal[VY] * planePoint[VY] +
                 keepNormal[VZ] * planePoint[VZ]);
 
-            Gothic_II_Addon::zTPlane clipPlane;
-            clipPlane.normal = keepNormal;
-            clipPlane.distance = d;
-            rnd->SetClipPlane(0, clipPlane);
-            rnd->SetClipPlaneEnable(1);
-            enabledUserClip = true;
+            const float planeEq[4] = {
+                keepNormal[VX], keepNormal[VY], keepNormal[VZ], d
+            };
+            enabledUserClip = ApplyD3D7UserClipPlane(planeEq, true);
         }
     }
 
     const int result = original(self, ignoredEdx, renderContext);
 
-    if (enabledUserClip && rnd)
-        rnd->SetClipPlaneEnable(0);
+    if (enabledUserClip)
+        ApplyD3D7UserClipPlane(nullptr, false);
 
     if (modifiedNearClip && cam)
         SetNearClip(cam, savedNearClip);
