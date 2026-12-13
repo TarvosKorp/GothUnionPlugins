@@ -143,8 +143,11 @@ static bool LookKeyDown() {
 }
 
 static bool FullDialogIsActive(Gothic_II_Addon::oCNpc* npc) {
-    if (!npc || npc->GetTalkingWith() == nullptr)
+    if (!npc)
         return false;
+    Gothic_II_Addon::oCNpc* partner = npc->GetTalkingWith();
+    if (partner != nullptr && partner != npc)
+        return true;
     if (Gothic_II_Addon::oCInformationManager::GetInformationManager().HasFinished() == 0)
         return true;
     if (Gothic_II_Addon::ogame &&
@@ -189,7 +192,7 @@ static float g_yawInfluence = g_yawInfluenceMovement;
 // ---------------------------------------------------------------------------
 static const float kDialogSensitivityScale = 0.5f;
 static const float kDialogMaxAngleDegrees = 5.0f;
-static const float kDialogPitchDownOffsetDegrees = 8.0f;
+static const float kDialogPitchDownOffsetDegrees = 6.0f;
 static const float kDialogSmoothTime = 0.14f;
 static const float kDialogBlendTime = 0.45f;
 static const float kDialogZoomFactor = 2.0f;
