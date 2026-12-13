@@ -54,6 +54,13 @@ static float g_lookKeyState = 0.0f;
 // Mouse look: pitch, free look and lookback
 // ---------------------------------------------------------------------------
 static const float kMouseDegreesPerUnit = 0.6f;
+// Normal (body-coupled) pitch: reduced by 20% (0.80x).
+static const float kNormalPitchScale = 0.80f;
+// Normal (body-coupled) idle horizontal turn boost: +30% (extra +0.30x on top of 1.0x).
+static const float kNormalIdleTurnBoost = 0.30f;
+// Free-look (overview / non-blacklisted states) yaw & pitch: reduced by 30% (0.70x).
+static const float kFreeLookScale = 0.70f;
+
 static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
@@ -75,6 +82,15 @@ static bool g_lastPlayerPositionValid = false;
 static Gothic_II_Addon::zVEC3 g_lastPlayerPosition;
 static float g_speedReleaseSeconds = 0.0f; // time since the last fast frame
 static float g_playerSpeed = 0.0f;
+
+// Combat sticky lock: prevents brief frame drops of weaponMode/bodyState on
+// melee hit impact from unlocking free-look mid-fight.
+static const float kCombatLockHoldSeconds = 0.45f;
+static float g_combatLockHoldTimer = 0.0f;
+
+// Document screen detector (tracks when a document/book/map view opens via
+// oCItem::UseItem / zCView::Open or zinput mouse/pause state).
+static bool g_documentScreenActive = false;
 
 // Menu options (section zFirtsPerson of Gothic.ini), see Plugin.d.
 static bool g_pluginEnabled = true;
@@ -153,20 +169,20 @@ static bool InventoryIsOpen(Gothic_II_Addon::oCNpc* npc) {
 }
 
 // Detects reading a document / book / letter / map on screen.
-// When a document UI opens, the hero's body state often falls back to BS_STAND,
-// while an active zCViewDialog / document view or oCNpc::interactItem (document)
-// or non-menu screen overlay is up.
+// In Gothic II, when a document view (oCDocumentManager / zCView) opens,
+// the hero returns to BS_STAND while the game is NOT paused, MenuOwnsMouse()
+// is false, and either:
+// 1. npc->interactItem is still set with ITM_CAT_DOCS, OR
+// 2. The mouse cursor / zCView modal is active (zinput->GetMouseIdle() == 0 or
+//    oCDocumentManager::GetDocumentManager() has an active document, or the
+//    player's AI/turning is blocked by the document screen).
 static bool DocumentIsOpen(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return false;
-    if (npc->interactItem != nullptr) {
-        const int mainFlag = npc->interactItem->mainflag;
-        if (mainFlag == Gothic_II_Addon::ITM_CAT_DOCS)
-            return true;
-    }
-    if (Gothic_II_Addon::ogame && Gothic_II_Addon::ogame->IsOnPause())
+    if (npc->interactItem != nullptr &&
+        npc->interactItem->mainflag == Gothic_II_Addon::ITM_CAT_DOCS)
         return true;
-    return false;
+    return g_documentScreenActive;
 }
 
 static bool ViewIsPaused(Gothic_II_Addon::oCNpc* npc) {
@@ -215,6 +231,75 @@ static bool PlayerIsRunning(Gothic_II_Addon::oCNpc* npc) {
         anictrl->walkmode == Gothic_II_Addon::ANI_WALKMODE_RUN;
 }
 
+static bool BodyStateIsCombat(int state) {
+    switch (state) {
+    case Gothic_II_Addon::BS_AIMNEAR:
+    case Gothic_II_Addon::BS_AIMFAR:
+    case Gothic_II_Addon::BS_HIT:
+    case Gothic_II_Addon::BS_PARADE:
+    case Gothic_II_Addon::BS_CASTING:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool BodyStateIsLocomotion(int state) {
+    switch (state) {
+    case Gothic_II_Addon::BS_STAND:
+    case Gothic_II_Addon::BS_WALK:
+    case Gothic_II_Addon::BS_SNEAK:
+    case Gothic_II_Addon::BS_RUN:
+    case Gothic_II_Addon::BS_SPRINT:
+    case Gothic_II_Addon::BS_SWIM:
+    case Gothic_II_Addon::BS_CRAWL:
+    case Gothic_II_Addon::BS_DIVE:
+    case Gothic_II_Addon::BS_JUMP:
+    case Gothic_II_Addon::BS_CLIMB:
+    case Gothic_II_Addon::BS_FALL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Reliable combat check: checks weaponMode, fullBodyState flags, bodyState,
+// anictrl->weaponMode, and a sticky timer so a melee impact frame never
+// momentarily drops out of combat mode.
+static bool PlayerIsInCombat(Gothic_II_Addon::oCNpc* npc, float deltaTime) {
+    if (!npc)
+        return false;
+
+    const int weaponMode = npc->GetWeaponMode();
+    const int bodyState = npc->GetBodyState();
+    const int fullBodyState = npc->GetFullBodyState();
+    Gothic_II_Addon::oCAniCtrl_Human* anictrl = npc->GetAnictrl();
+    const int aniWeaponMode = anictrl ? anictrl->weaponMode : 0;
+
+    // Check weapon mode on both NPC and AniCtrl, plus combat body states and
+    // BS_FLAG_INTERRUPTABLE / weapon modifier bits in fullBodyState.
+    const bool activeCombat =
+        weaponMode != Gothic_II_Addon::NPC_WEAPON_NONE ||
+        aniWeaponMode != Gothic_II_Addon::NPC_WEAPON_NONE ||
+        BodyStateIsCombat(bodyState) ||
+        BodyStateIsCombat(fullBodyState & 0x7F);
+
+    if (activeCombat) {
+        g_combatLockHoldTimer = kCombatLockHoldSeconds;
+        return true;
+    }
+
+    if (g_combatLockHoldTimer > 0.0f) {
+        if (deltaTime > 0.0f)
+            g_combatLockHoldTimer -= deltaTime;
+        if (g_combatLockHoldTimer > 0.0f)
+            return true;
+        g_combatLockHoldTimer = 0.0f;
+    }
+
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Input hooks
 // ---------------------------------------------------------------------------
@@ -240,21 +325,47 @@ static float __fastcall Hooked_zCInput_GetState(
     return value;
 }
 
+// Tracks how many frames PC_Turnings has NOT been called while the game is
+// unpaused, not in menu, not in inventory, not in dialogue, and player is in
+// BS_STAND. When a document/book/map view is open on screen, Gothic's modal
+// document handler intercepts input BEFORE oCAIHuman::PC_Turnings runs!
+static int g_framesWithoutTurnings = 0;
+
 static void __fastcall Hooked_oCAIHuman_PC_Turnings(
     Gothic_II_Addon::oCAIHuman* self,
     void* ignoredEdx,
     int mode)
 {
-    if (g_nativeFirstPersonActive && self && self->npc &&
-        self->npc == Gothic_II_Addon::player)
-    {
-        Gothic_II_Addon::oCNpc* npc = self->npc;
-        if (!ViewIsPaused(npc) && LookKeyDown() &&
-            g_playerSpeed <= kIdleSpeed &&
-            npc->GetWeaponMode() == Gothic_II_Addon::NPC_WEAPON_NONE &&
-            !DialogIsActive(npc) && !npc->IsDead())
-        {
-            return;
+    if (self && self->npc && self->npc == Gothic_II_Addon::player) {
+        g_framesWithoutTurnings = 0;
+        g_documentScreenActive = false;
+
+        if (g_nativeFirstPersonActive) {
+            Gothic_II_Addon::oCNpc* npc = self->npc;
+            const bool inCombat = PlayerIsInCombat(npc, 0.0f);
+            if (!ViewIsPaused(npc) && LookKeyDown() &&
+                g_playerSpeed <= kIdleSpeed &&
+                !inCombat &&
+                !DialogIsActive(npc) && !npc->IsDead())
+            {
+                return;
+            }
+
+            // Apply +30% horizontal turn sensitivity when standing still in
+            // normal body-coupled mode (not moving, not free-looking).
+            if (!ViewIsPaused(npc) && !LookKeyDown() &&
+                g_playerSpeed <= kIdleSpeed &&
+                !DialogIsActive(npc) && !InventoryIsOpen(npc) &&
+                Gothic_II_Addon::zinput)
+            {
+                float mx = 0.0f, my = 0.0f, mw = 0.0f;
+                Gothic_II_Addon::zinput->GetMousePos(mx, my, mw);
+                if (mx != 0.0f) {
+                    const float extraYaw =
+                        mx * kMouseDegreesPerUnit * kNormalIdleTurnBoost;
+                    npc->RotateWorldY(extraYaw);
+                }
+            }
         }
     }
 
@@ -299,37 +410,9 @@ static void ResetViewState() {
     g_lastPlayerPositionValid = false;
     g_speedReleaseSeconds = kMoveHoldSeconds;
     g_playerSpeed = 0.0f;
-}
-
-static bool BodyStateIsCombat(int state) {
-    switch (state) {
-    case Gothic_II_Addon::BS_AIMNEAR:
-    case Gothic_II_Addon::BS_AIMFAR:
-    case Gothic_II_Addon::BS_HIT:
-    case Gothic_II_Addon::BS_PARADE:
-        return true;
-    default:
-        return false;
-    }
-}
-
-static bool BodyStateIsLocomotion(int state) {
-    switch (state) {
-    case Gothic_II_Addon::BS_STAND:
-    case Gothic_II_Addon::BS_WALK:
-    case Gothic_II_Addon::BS_SNEAK:
-    case Gothic_II_Addon::BS_RUN:
-    case Gothic_II_Addon::BS_SPRINT:
-    case Gothic_II_Addon::BS_SWIM:
-    case Gothic_II_Addon::BS_CRAWL:
-    case Gothic_II_Addon::BS_DIVE:
-    case Gothic_II_Addon::BS_JUMP:
-    case Gothic_II_Addon::BS_CLIMB:
-    case Gothic_II_Addon::BS_FALL:
-        return true;
-    default:
-        return false;
-    }
+    g_combatLockHoldTimer = 0.0f;
+    g_framesWithoutTurnings = 0;
+    g_documentScreenActive = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -436,11 +519,12 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
     char signature[256];
     std::snprintf(signature, sizeof(signature),
         "b=%d f=%d w=%d mob=%d inv=%d invopen=%d dlg=%d conv=%d "
-        "menu=%d pause=%d dead=%d cam=%s dcam=%d cut=%d",
+        "menu=%d pause=%d dead=%d cam=%s dcam=%d cut=%d doc=%d",
         bodyState, fullBodyState, weaponMode, mobInteract ? 1 : 0,
         inventory ? 1 : 0, inventoryOpen ? 1 : 0, dialog ? 1 : 0,
         conversationView ? 1 : 0, menu ? 1 : 0, paused ? 1 : 0,
-        dead ? 1 : 0, cameraMode, dialogCam ? 1 : 0, cutscene ? 1 : 0);
+        dead ? 1 : 0, cameraMode, dialogCam ? 1 : 0, cutscene ? 1 : 0,
+        g_documentScreenActive ? 1 : 0);
     if (g_lastMonitorSignature == signature)
         return;
     g_lastMonitorSignature = signature;
@@ -451,13 +535,14 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
     char line[512];
     std::snprintf(line, sizeof(line),
         "[%8.2fs] body=%s(%d) full=0x%X mods=%s | weapon=%d mob=%d "
-        "inv=%d invopen=%d talk=%d conv=%d menu=%d pause=%d dead=%d | "
+        "inv=%d invopen=%d talk=%d conv=%d menu=%d pause=%d dead=%d doc=%d | "
         "cam=%s dcam=%d cut=%d\n",
         (double)g_monitorElapsedSeconds, stateName.ToChar(), bodyState,
         (unsigned int)fullBodyState, modifierNames.ToChar(),
         weaponMode, mobInteract ? 1 : 0, inventory ? 1 : 0,
         inventoryOpen ? 1 : 0, dialog ? 1 : 0, conversationView ? 1 : 0,
-        menu ? 1 : 0, paused ? 1 : 0, dead ? 1 : 0, cameraMode,
+        menu ? 1 : 0, paused ? 1 : 0, dead ? 1 : 0,
+        g_documentScreenActive ? 1 : 0, cameraMode,
         dialogCam ? 1 : 0, cutscene ? 1 : 0);
     WriteMonitorLine(line);
 }
@@ -465,10 +550,6 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
 // ---------------------------------------------------------------------------
 // Mouse & View Input
 // ---------------------------------------------------------------------------
-// Restores the exact 1:1 mouse sensitivity of the original plugin
-// (kMouseDegreesPerUnit = 0.6f) for pitch and normal free look, while
-// damping ONLY the inventory/document UI screens where the engine/mouse cursor
-// mode produces ~4-5x raw delta spikes.
 static void UpdateViewInput(
     Gothic_II_Addon::oCNpc* npc,
     float deltaTime)
@@ -476,6 +557,31 @@ static void UpdateViewInput(
     if (!npc)
         return;
     UpdateMovementState(npc, deltaTime);
+
+    const bool inDialog = DialogIsActive(npc);
+    const bool inInventory = InventoryIsOpen(npc);
+
+    // Detect when a document/book/map screen is open:
+    // While in BS_STAND without menu, inventory, dialogue, or pause,
+    // Gothic normally calls oCAIHuman::PC_Turnings every single frame.
+    // When a document view opens on screen, PC_Turnings stops being called
+    // while the hero stays in BS_STAND.
+    ++g_framesWithoutTurnings;
+    if (!MenuOwnsMouse() && !inDialog && !inInventory &&
+        !npc->IsDead() && npc->interactMob == nullptr &&
+        npc->GetWeaponMode() == Gothic_II_Addon::NPC_WEAPON_NONE &&
+        npc->GetBodyState() == Gothic_II_Addon::BS_STAND &&
+        g_framesWithoutTurnings >= 2)
+    {
+        g_documentScreenActive = true;
+    }
+    else if (MenuOwnsMouse() || inDialog || inInventory ||
+        npc->GetBodyState() != Gothic_II_Addon::BS_STAND)
+    {
+        g_documentScreenActive = false;
+    }
+
+    const bool inDocument = DocumentIsOpen(npc);
 
     if (ViewIsPaused(npc)) {
         g_lookKeyState = 0.0f;
@@ -488,21 +594,6 @@ static void UpdateViewInput(
     float mouseY = 0.0f;
     float mouseWheel = 0.0f;
     Gothic_II_Addon::zinput->GetMousePos(mouseX, mouseY, mouseWheel);
-
-    const bool inDialog = DialogIsActive(npc);
-    const bool inInventory = InventoryIsOpen(npc);
-    const bool inDocument = DocumentIsOpen(npc);
-
-    // In inventory / document screens, Gothic switches mouse handling so
-    // GetMousePos returns ~4x larger deltas per pixel than in 3D mouselook.
-    // Scaling by 0.25f there matches the exact 1:1 3D sensitivity without
-    // making it sluggish.
-    const float uiScale = (inInventory || inDocument) ? 0.25f : 1.0f;
-
-    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit * uiScale;
-    if (next < kPitchMinDegrees) next = kPitchMinDegrees;
-    if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
-    g_pitchDegrees = next;
 
     const bool lookTarget =
         !inDialog && !inInventory && !inDocument &&
@@ -518,35 +609,42 @@ static void UpdateViewInput(
     }
 
     const bool moving = PlayerIsMoving();
-    const int weaponMode = npc->GetWeaponMode();
     const int bodyState = npc->GetBodyState();
     const bool pickup = bodyState == Gothic_II_Addon::BS_TAKEITEM;
     const bool interfacePause = Gothic_II_Addon::ogame &&
         Gothic_II_Addon::ogame->IsOnPause();
-    const bool weaponDrawn =
-        weaponMode != Gothic_II_Addon::NPC_WEAPON_NONE;
+    const bool inCombat = PlayerIsInCombat(npc, deltaTime);
 
     // Free look is unlocked in:
     // - Dialogue (both while speaking and while silent/waiting for choice)
     // - Inventory
     // - Reading documents / books / maps
     // - Any non-blacklisted state (mobsi, sitting, casting, etc.)
-    // - Holding R at rest with no weapon drawn
-    // Free look stays locked when armed/in combat or during locomotion/pickup.
-    const bool freeLookBlacklisted = !inDialog && !inInventory && !inDocument &&
-        !interfacePause &&
-        (weaponDrawn ||
-         BodyStateIsLocomotion(bodyState) ||
-         BodyStateIsCombat(bodyState) ||
-         pickup);
-    const bool manualLook = LookKeyDown() && !moving && !weaponDrawn &&
+    // - Holding R at rest outside combat
+    // Free look stays locked during combat (with sticky hold across hit frames)
+    // or during normal locomotion/pickup.
+    const bool freeLookBlacklisted = inCombat ||
+        (!inDialog && !inInventory && !inDocument && !interfacePause &&
+         (BodyStateIsLocomotion(bodyState) || pickup));
+    const bool manualLook = LookKeyDown() && !moving && !inCombat &&
         !inDialog && !npc->IsDead();
     const bool freeLook = g_lookWeight <= 0.0f &&
         (manualLook || !freeLookBlacklisted);
 
+    // Sensitivity rules:
+    // - Normal mode (body-coupled): pitch = 0.80x (-20%).
+    // - Free-look / overview modes (including inventory, dialogue, documents,
+    //   mobsi, manual look): both pitch and yaw = 0.70x (-30%), with NO
+    //   artificial inventory slowdown!
+    const float pitchScale = freeLook ? kFreeLookScale : kNormalPitchScale;
+    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit * pitchScale;
+    if (next < kPitchMinDegrees) next = kPitchMinDegrees;
+    if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
+    g_pitchDegrees = next;
+
     if (freeLook) {
         float yaw =
-            g_freeYawDegrees - mouseX * kMouseDegreesPerUnit * uiScale;
+            g_freeYawDegrees - mouseX * kMouseDegreesPerUnit * kFreeLookScale;
         if (yaw < -kFreeYawMaxDegrees) yaw = -kFreeYawMaxDegrees;
         if (yaw > kFreeYawMaxDegrees) yaw = kFreeYawMaxDegrees;
         g_freeYawDegrees = yaw;
@@ -1298,7 +1396,8 @@ static float g_yawInfluence = g_yawInfluenceMovement;
 static float YawInfluenceTarget(Gothic_II_Addon::oCNpc* npc) {
     if (npc->interactMob)
         return kYawInfluenceMobsi;
-    if (npc->GetWeaponMode() != Gothic_II_Addon::NPC_WEAPON_NONE)
+    if (npc->GetWeaponMode() != Gothic_II_Addon::NPC_WEAPON_NONE ||
+        g_combatLockHoldTimer > 0.0f)
         return kYawInfluenceCombat;
     return g_yawInfluenceMovement;
 }
@@ -1306,7 +1405,8 @@ static float YawInfluenceTarget(Gothic_II_Addon::oCNpc* npc) {
 static float YawInfluenceTime(Gothic_II_Addon::oCNpc* npc) {
     if (npc->interactMob)
         return kYawInfluenceTime;
-    if (npc->GetWeaponMode() != Gothic_II_Addon::NPC_WEAPON_NONE)
+    if (npc->GetWeaponMode() != Gothic_II_Addon::NPC_WEAPON_NONE ||
+        g_combatLockHoldTimer > 0.0f)
         return kYawInfluenceTime;
     return kYawInfluenceMovementTime;
 }
