@@ -145,9 +145,6 @@ static bool LookKeyDown() {
 static bool FullDialogIsActive(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return false;
-    Gothic_II_Addon::oCNpc* partner = npc->GetTalkingWith();
-    if (partner != nullptr && partner != npc)
-        return true;
     if (Gothic_II_Addon::oCInformationManager::GetInformationManager().HasFinished() == 0)
         return true;
     if (Gothic_II_Addon::ogame &&
@@ -208,9 +205,35 @@ static bool g_wasInDialog = false;
 static Gothic_II_Addon::oCNpc* GetDialogPartner(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return nullptr;
+
     Gothic_II_Addon::oCNpc* partner = npc->GetTalkingWith();
     if (partner && partner != npc)
         return partner;
+
+    Gothic_II_Addon::oCNpc* focusNpc = npc->GetFocusNpc();
+    if (focusNpc && focusNpc != npc)
+        return focusNpc;
+
+    Gothic_II_Addon::zCAICamera* cam = Gothic_II_Addon::zCAICamera::current;
+    if (cam) {
+        if (cam->target && cam->target != npc) {
+            Gothic_II_Addon::oCNpc* targetNpc =
+                Gothic_II_Addon::zDYNAMIC_CAST<Gothic_II_Addon::oCNpc>(cam->target);
+            if (targetNpc && targetNpc != npc)
+                return targetNpc;
+        }
+        const int count = cam->targetVobList.GetNum();
+        for (int i = 0; i < count; ++i) {
+            Gothic_II_Addon::zCVob* vob = cam->targetVobList[i];
+            if (!vob || vob == npc)
+                continue;
+            Gothic_II_Addon::oCNpc* listNpc =
+                Gothic_II_Addon::zDYNAMIC_CAST<Gothic_II_Addon::oCNpc>(vob);
+            if (listNpc && listNpc != npc)
+                return listNpc;
+        }
+    }
+
     return nullptr;
 }
 
