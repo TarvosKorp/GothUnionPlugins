@@ -1,15 +1,16 @@
 // zFirstPerson — direct first-person mode toggle for Gothic II Addon.
 //
-// Camera: after world/animation updates (right before zCWorld::Render), the
-// camera vob is placed at the BIP01 HEAD, lifted and pushed forward (plus a
-// neck-compensation term while looking down). Yaw follows a model bone
-// (low-pass filtered): the root while moving, a configurable one in mobsi
-// poses; pitch is driven by the mouse and clamped. The player's body is kept
-// opaque while the head camera is active.
-// Head & Helmet: clipped smoothly during the player's model render via a
-// head-bone-anchored clipping plane (via IDirect3DDevice7 in DX7 and
-// zrenderer->SetRenderState in GD3D11) + per-hero nearClipZ override, plus
-// node/attachment hiding for discrete meshes.
+// Camera: after the native zCAICamera::DoAI runs, the camera vob is placed at
+// the BIP01 HEAD, lifted and pushed forward (plus a neck-compensation term
+// while looking down). Yaw follows a model bone (low-pass filtered): the root
+// while moving, a configurable one in mobsi poses; pitch is driven by the
+// mouse and clamped. The player's body is kept opaque while the head camera is
+// active.
+// Head: hidden only while this binding is active, re-hidden every frame (the
+// engine re-attaches the head visual on armor changes), restored otherwise.
+// Head attachments (anything at or below BIP01 HEAD) are hidden the same way,
+// and in the native G2A soft-skin pass triangles rigidly bound to BIP01 HEAD
+// and its child bones are degenerated in a temporary index buffer.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -53,13 +54,16 @@ static float g_lookKeyState = 0.0f;
 // Mouse look: pitch, free look and lookback
 // ---------------------------------------------------------------------------
 static const float kMouseDegreesPerUnit = 0.6f;
+static const float kFreeLookScale = 0.35f;
+static const float kInventoryLookScale = 0.06f;
+static const float kMaxMouseDeltaPerFrame = 80.0f;
 static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
 
 static const float kFreeYawMaxDegrees = 85.0f;
 static const float kFreeYawReturnSpeed = 240.0f; // degrees per second
-static const float kFreeYawSmoothTime = 0.05f;   // like the body yaw filter
+static const float kFreeYawSmoothTime = 0.06f;
 static float g_freeYawDegrees = 0.0f;            // input target
 static float g_freeYawSmoothed = 0.0f;           // applied to the camera
 
@@ -83,11 +87,10 @@ static float g_cameraHeightOffset = 11.0f;
 static float g_cameraForwardOffset = 3.0f;
 static float g_horizontalFovDegrees = 120.0f;
 
-// Per-hero volumetric/near clip override (controlled by kNearClipZ slider in Plugin.d).
-// Applied ONLY while rendering the player's own model so world geometry & weapons
-// are never clipped, while helmets/visors/beast snouts are smoothly sliced off.
-static float g_heroClipDistance = 22.0f;
-static bool g_nearClipEnabled = true;
+// Near clip plane. Applied only after the option is stored in Gothic.ini;
+// until then the engine value is kept.
+static float g_nearClipZ = 5.0f;
+static bool g_nearClipEnabled = false;
 
 // Neck compensation while looking down.
 static const float kNeckForwardStartPitch = 15.0f;
@@ -95,11 +98,7 @@ static const float kNeckForwardFullPitch = 75.0f;
 static float g_neckForwardMaximum = 15.0f;
 
 static const float kMillisecondsToSeconds = 0.001f;
-
-// Allow up to 0.25s dt so low-FPS hitches (4-20 FPS) do not cause time dilation
-// in exponential angle smoothing filters.
 static const float kMaximumFrameTime = 0.25f; // seconds
-
 static const float kYawTime = 0.045f;
 
 static const float kYawInfluenceMobsi = 1.0f;
@@ -196,6 +195,16 @@ static bool PlayerIsRunning(Gothic_II_Addon::oCNpc* npc) {
         anictrl->walkmode == Gothic_II_Addon::ANI_WALKMODE_RUN;
 }
 
+static float ClampMouseAxis(float delta) {
+    if (!std::isfinite(delta))
+        return 0.0f;
+    if (delta < -kMaxMouseDeltaPerFrame)
+        return -kMaxMouseDeltaPerFrame;
+    if (delta > kMaxMouseDeltaPerFrame)
+        return kMaxMouseDeltaPerFrame;
+    return delta;
+}
+
 // ---------------------------------------------------------------------------
 // Input hooks
 // ---------------------------------------------------------------------------
@@ -233,7 +242,7 @@ static void __fastcall Hooked_oCAIHuman_PC_Turnings(
         if (!ViewIsPaused(npc) && LookKeyDown() &&
             g_playerSpeed <= kIdleSpeed &&
             npc->GetWeaponMode() == Gothic_II_Addon::NPC_WEAPON_NONE &&
-            npc->GetTalkingWith() == nullptr && !npc->IsDead())
+            !DialogIsActive(npc) && !npc->IsDead())
         {
             return;
         }
@@ -357,8 +366,7 @@ static void OpenMonitorLog() {
         std::fprintf(g_monitorFile,
             "zFirstPerson state monitor\n"
             "path: %s\n"
-            "Home toggles the monitor. Lines are written only when the state "
-            "changes.\n",
+            "Home toggles the monitor. State changes and 0.5 s FP windows.\n",
             path);
         std::fflush(g_monitorFile);
     }
@@ -459,18 +467,25 @@ static void UpdateViewInput(
     if (!Gothic_II_Addon::zinput)
         return;
 
-    float mouseX = 0.0f;
-    float mouseY = 0.0f;
+    float rawMouseX = 0.0f;
+    float rawMouseY = 0.0f;
     float mouseWheel = 0.0f;
-    Gothic_II_Addon::zinput->GetMousePos(mouseX, mouseY, mouseWheel);
+    Gothic_II_Addon::zinput->GetMousePos(rawMouseX, rawMouseY, mouseWheel);
 
-    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit;
+    const float mouseX = ClampMouseAxis(rawMouseX);
+    const float mouseY = ClampMouseAxis(rawMouseY);
+
+    const bool inDialog = DialogIsActive(npc);
+    const bool inInventory = InventoryIsOpen(npc);
+
+    const float pitchScale = inInventory ? kInventoryLookScale : kFreeLookScale;
+    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit * pitchScale;
     if (next < kPitchMinDegrees) next = kPitchMinDegrees;
     if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
     g_pitchDegrees = next;
 
     const bool lookTarget =
-        LookKeyDown() && PlayerIsRunning(npc);
+        !inDialog && !inInventory && LookKeyDown() && PlayerIsRunning(npc);
     if (deltaTime <= 0.0f) {
         g_lookWeight = lookTarget ? 1.0f : 0.0f;
     }
@@ -484,23 +499,31 @@ static void UpdateViewInput(
     const bool moving = PlayerIsMoving();
     const int weaponMode = npc->GetWeaponMode();
     const int bodyState = npc->GetBodyState();
-    const bool inDialog = DialogIsActive(npc);
-    const bool inInventory = InventoryIsOpen(npc);
     const bool pickup = bodyState == Gothic_II_Addon::BS_TAKEITEM;
     const bool interfacePause = Gothic_II_Addon::ogame &&
         Gothic_II_Addon::ogame->IsOnPause();
-    const bool freeLookBlacklisted = !inDialog && !inInventory &&
-        !interfacePause &&
-        (BodyStateIsLocomotion(bodyState) ||
-         BodyStateIsCombat(bodyState) ||
-         pickup);
-    const bool manualLook = LookKeyDown() && !moving &&
-        weaponMode == Gothic_II_Addon::NPC_WEAPON_NONE &&
+    const bool weaponDrawn =
+        weaponMode != Gothic_II_Addon::NPC_WEAPON_NONE;
+
+    // Keep horizontal free look locked in dialogue (consistent behavior while
+    // speaking/silent), while armed/in combat, during locomotion, or while
+    // picking up items. Allow free look in inventory (with reduced sensitivity)
+    // and when holding R at rest with no weapon drawn.
+    const bool freeLookLocked = inDialog || weaponDrawn ||
+        (!inInventory && !interfacePause &&
+         (BodyStateIsLocomotion(bodyState) ||
+          BodyStateIsCombat(bodyState) ||
+          pickup));
+    const bool manualLook = LookKeyDown() && !moving && !weaponDrawn &&
         !inDialog && !npc->IsDead();
     const bool freeLook = g_lookWeight <= 0.0f &&
-        (manualLook || !freeLookBlacklisted);
+        (!freeLookLocked || manualLook);
+
     if (freeLook) {
-        float yaw = g_freeYawDegrees - mouseX * kMouseDegreesPerUnit;
+        const float yawScale =
+            inInventory ? kInventoryLookScale : kFreeLookScale;
+        float yaw =
+            g_freeYawDegrees - mouseX * kMouseDegreesPerUnit * yawScale;
         if (yaw < -kFreeYawMaxDegrees) yaw = -kFreeYawMaxDegrees;
         if (yaw > kFreeYawMaxDegrees) yaw = kFreeYawMaxDegrees;
         g_freeYawDegrees = yaw;
@@ -538,67 +561,45 @@ static float ComputeNeckFactor() {
 }
 
 // ---------------------------------------------------------------------------
-// Near clip helper (used locally ONLY during player model render)
+// Near clip plane & Field of view
 // ---------------------------------------------------------------------------
+struct NearClipState {
+    Gothic_II_Addon::zCCamera* camera = nullptr;
+    float original = 0.0f;
+};
+static NearClipState g_nearClip;
+
 static void SetNearClip(Gothic_II_Addon::zCCamera* camera, float z) {
-    if (!camera)
-        return;
     camera->nearClipZ = z;
     camera->UpdateProjectionMatrix();
     camera->SetUpFrustum();
 }
 
-// ---------------------------------------------------------------------------
-// Hardware D3D7 User Clip Plane helper (via zCRnd_D3D::xd3d_pd3dDevice7)
-// ---------------------------------------------------------------------------
-// zCRenderer itself does not declare SetClipPlane in ZenGin headers, so we
-// program IDirect3DDevice7 directly when running on the native DX7 renderer
-// (and gracefully skip if running under GD3D11, where xd3d_pd3dDevice7 is null
-// or absent — GD3D11 still uses the per-hero nearClipZ override below).
-struct IDirect3DDevice7_ClipVtbl {
-    void* methods[35];
-    // Slot 18: SetRenderState(DWORD state, DWORD value)
-    // Slot 32: SetClipPlane(DWORD index, float* planeEquation)
-};
-
-static bool ApplyD3D7UserClipPlane(const float planeEq[4], bool enable) {
-    Gothic_II_Addon::zCRenderer* rnd = Gothic_II_Addon::zrenderer;
-    if (!rnd)
-        return false;
-    // In Gothic II Addon (zCRnd_D3D), xd3d_pd3dDevice7 is stored at offset 0x0C
-    // (immediately after vptr, polyDrawMode, and xd3d_pd3d7). Verify pointer
-    // safety before calling COM vtable slots.
-    uintptr_t* rawRnd = reinterpret_cast<uintptr_t*>(rnd);
-    void* d3dDevice7 = reinterpret_cast<void*>(rawRnd[3]); // offset 0x0C
-    if (!d3dDevice7 || IsBadReadPtr(d3dDevice7, sizeof(void*)))
-        return false;
-    void** vtbl = *reinterpret_cast<void***>(d3dDevice7);
-    if (!vtbl || IsBadReadPtr(vtbl, sizeof(void*) * 34))
-        return false;
-
-    using SetRenderStateFn = long(__stdcall*)(void*, unsigned long, unsigned long);
-    using SetClipPlaneFn = long(__stdcall*)(void*, unsigned long, const float*);
-
-    SetRenderStateFn setRenderState = reinterpret_cast<SetRenderStateFn>(vtbl[18]);
-    SetClipPlaneFn setClipPlane = reinterpret_cast<SetClipPlaneFn>(vtbl[32]);
-    if (!setRenderState || !setClipPlane)
-        return false;
-
-    // D3DRS_CLIPPLANEENABLE = 152, D3DCLIPPLANE0 = 1
-    if (enable && planeEq) {
-        if (setClipPlane(d3dDevice7, 0, planeEq) != 0)
-            return false;
-        setRenderState(d3dDevice7, 152, 1);
-    }
-    else {
-        setRenderState(d3dDevice7, 152, 0);
-    }
-    return true;
+static void RestoreNearClip() {
+    if (g_nearClip.camera && Gothic_II_Addon::ogame &&
+        Gothic_II_Addon::ogame->camera == g_nearClip.camera)
+        SetNearClip(g_nearClip.camera, g_nearClip.original);
+    g_nearClip = NearClipState();
 }
 
-// ---------------------------------------------------------------------------
-// Field of view
-// ---------------------------------------------------------------------------
+static void UpdateNearClip(bool apply) {
+    if (!apply || !g_nearClipEnabled) {
+        RestoreNearClip();
+        return;
+    }
+    Gothic_II_Addon::zCCamera* camera =
+        Gothic_II_Addon::ogame ? Gothic_II_Addon::ogame->camera : nullptr;
+    if (!camera)
+        return;
+    if (g_nearClip.camera != camera) {
+        RestoreNearClip();
+        g_nearClip.original = camera->nearClipZ;
+        g_nearClip.camera = camera;
+    }
+    if (camera->nearClipZ != g_nearClipZ)
+        SetNearClip(camera, g_nearClipZ);
+}
+
 struct FovState {
     Gothic_II_Addon::zCCamera* camera = nullptr;
     float originalH = 0.0f;
@@ -651,44 +652,18 @@ static void UpdateFov(bool apply) {
 }
 
 // ---------------------------------------------------------------------------
-// Head visibility & bone discovery (supports humans + transformed monsters)
+// Head visibility & hierarchy helpers (strictly BIP01 HEAD + child bones)
 // ---------------------------------------------------------------------------
 struct HeadState {
     Gothic_II_Addon::zCModel* model = nullptr;
     Gothic_II_Addon::zCModelNodeInst* node = nullptr;
     Gothic_II_Addon::zCModelNodeInst* rootNode = nullptr;
-    Gothic_II_Addon::zCModelNodeInst* helmetNode = nullptr;
-    Gothic_II_Addon::zCModelNodeInst* jawsNode = nullptr;
     Gothic_II_Addon::zCModelNodeInst* yawBones[kMobsiParentCount] = {};
     bool yawBoneFlip[kMobsiParentCount] = {};
     bool yawBoneFlipValid[kMobsiParentCount] = {};
     Gothic_II_Addon::zCVisual* savedVisual = nullptr;
 };
 static HeadState g_head;
-
-// Universal head node finder: checks BIP01 HEAD first, then falls back to any
-// bone whose name contains "HEAD" (e.g. dragon snapper / shadowbeast / orc).
-static Gothic_II_Addon::zCModelNodeInst* FindHeadNode(
-    Gothic_II_Addon::zCModel* model)
-{
-    if (!model)
-        return nullptr;
-    Gothic_II_Addon::zSTRING headName("BIP01 HEAD");
-    Gothic_II_Addon::zCModelNodeInst* node = model->SearchNode(headName);
-    if (node)
-        return node;
-
-    const int nodeCount = model->nodeList.GetNumInList();
-    for (int i = 0; i < nodeCount; ++i) {
-        Gothic_II_Addon::zCModelNodeInst* candidate = model->nodeList[i];
-        if (!candidate || !candidate->protoNode)
-            continue;
-        const char* name = candidate->protoNode->nodeName.ToChar();
-        if (name && std::strstr(name, "HEAD") != nullptr)
-            return candidate;
-    }
-    return nullptr;
-}
 
 static bool NormalizeHorizontal(Gothic_II_Addon::zVEC3& direction) {
     direction[VY] = 0.0f;
@@ -733,10 +708,13 @@ static void RestoreHiddenAttachments() {
     g_hiddenAttachments.clear();
 }
 
+// Returns true if candidate is BIP01 HEAD or one of its child/descendant bones.
 static bool IsNodeAtOrBelow(
     Gothic_II_Addon::zCModelNodeInst* candidate,
     Gothic_II_Addon::zCModelNodeInst* ancestor)
 {
+    if (!candidate || !ancestor)
+        return false;
     for (int depth = 0; candidate && depth < 128; ++depth) {
         if (candidate == ancestor)
             return true;
@@ -745,9 +723,8 @@ static bool IsNodeAtOrBelow(
     return false;
 }
 
-static bool IsHeadAttachmentNode(Gothic_II_Addon::zCModelNodeInst* node) {
-    return node && (IsNodeAtOrBelow(node, g_head.node) ||
-        node == g_head.helmetNode || node == g_head.jawsNode);
+static bool IsHeadSubtreeNode(Gothic_II_Addon::zCModelNodeInst* node) {
+    return node && g_head.node && IsNodeAtOrBelow(node, g_head.node);
 }
 
 static Gothic_II_Addon::zCModel::zTMdl_NodeVobAttachment* FindAttachment(
@@ -769,7 +746,7 @@ static void HideHeadAttachments(Gothic_II_Addon::zCModel* model) {
         HiddenAttachment& hidden = g_hiddenAttachments[index];
         Gothic_II_Addon::zCModel::zTMdl_NodeVobAttachment* attachment =
             FindAttachment(model, hidden.vob);
-        if (attachment && IsHeadAttachmentNode(attachment->mnode)) {
+        if (attachment && IsHeadSubtreeNode(attachment->mnode)) {
             ++index;
             continue;
         }
@@ -782,7 +759,7 @@ static void HideHeadAttachments(Gothic_II_Addon::zCModel* model) {
     for (int index = 0; index < count; ++index) {
         Gothic_II_Addon::zCModel::zTMdl_NodeVobAttachment& attachment =
             model->attachedVobList[index];
-        if (!attachment.vob || !IsHeadAttachmentNode(attachment.mnode))
+        if (!attachment.vob || !IsHeadSubtreeNode(attachment.mnode))
             continue;
 
         bool known = false;
@@ -803,6 +780,7 @@ static void HideHeadAttachments(Gothic_II_Addon::zCModel* model) {
 
 static void ResetHeadState() {
     RestoreFov();
+    RestoreNearClip();
     RestoreHiddenAttachments();
     ReleaseSavedHeadVisual();
     g_head = HeadState();
@@ -848,26 +826,29 @@ static void RefreshMobsiParentNodes(
     }
 }
 
-static void EnsureHeadModelCache(Gothic_II_Addon::oCNpc* npc) {
+static void UpdateHeadVisibility(bool hide, Gothic_II_Addon::oCNpc* npc) {
     Gothic_II_Addon::zCModel* model = npc ? npc->GetModel() : nullptr;
+    if (model && model == g_head.model && g_head.node) {
+        bool found = false;
+        for (int i = 0; i < model->nodeList.GetNum(); ++i)
+            if (model->nodeList[i] == g_head.node) { found = true; break; }
+        if (!found) ResetHeadState();
+    }
     if (model != g_head.model) {
         ResetHeadState();
         g_head.model = model;
         if (model) {
-            g_head.node = FindHeadNode(model);
+            Gothic_II_Addon::zSTRING headName("BIP01 HEAD");
+            g_head.node = model->SearchNode(headName);
+            if (!g_head.node && zoptions) {
+                zSTRING other = zoptions->ReadString("zFirtsPerson", "FPAltHead", "HEAD");
+                if (other.ToChar() && *other.ToChar()) g_head.node = model->SearchNode(other);
+            }
             Gothic_II_Addon::zSTRING rootName("BIP01");
             g_head.rootNode = model->SearchNode(rootName);
-            Gothic_II_Addon::zSTRING helmetName("ZS_HELMET");
-            g_head.helmetNode = model->SearchNode(helmetName);
-            Gothic_II_Addon::zSTRING jawsName("ZS_JAWS");
-            g_head.jawsNode = model->SearchNode(jawsName);
             RefreshMobsiParentNodes(model, npc);
         }
     }
-}
-
-static void UpdateHeadVisibility(bool hide, Gothic_II_Addon::oCNpc* npc) {
-    EnsureHeadModelCache(npc);
     if (!g_head.model || !g_head.node)
         return;
 
@@ -896,8 +877,6 @@ static void UpdateHeadVisibility(bool hide, Gothic_II_Addon::oCNpc* npc) {
 // ---------------------------------------------------------------------------
 // Camera binding
 // ---------------------------------------------------------------------------
-static bool g_cameraBoundThisFrame = false;
-
 static bool CanBindHeadCamera(
     Gothic_II_Addon::zCAICamera* camera,
     Gothic_II_Addon::zCVob* hostVob)
@@ -913,12 +892,12 @@ static bool CanBindHeadCamera(
         return false;
     if (camera->inCutsceneMode || camera->dialogCam != nullptr)
         return false;
-    if (std::strcmp(camera->curcammode.ToChar(), "CAMMODFIRSTPERSON") != 0)
+    const char* mode = camera->curcammode.ToChar();
+    if (!mode || std::strcmp(mode, "CAMMODFIRSTPERSON") != 0)
         return false;
     return true;
 }
 
-// Body visibility
 struct BodyAlphaState {
     Gothic_II_Addon::oCNpc* npc = nullptr;
     int savedShowVisual = 0;
@@ -972,6 +951,320 @@ static void UpdateBodyAlpha(bool bind, Gothic_II_Addon::oCNpc* npc) {
             }
         }
         g_bodyAlpha.npc = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render-time BSP camera resample + soft-skin head-subtree culling (G2A)
+// ---------------------------------------------------------------------------
+struct FpPose {
+    oCNpc* owner = nullptr;
+    zCVob* host = nullptr;
+    zMAT4 basis;
+    zVEC3 offset, sampledHead;
+};
+static FpPose g_fpPose;
+static bool g_fpLate = true;
+static float g_fpHeadWeightThreshold = 0.5f;
+static bool g_fpCullHeadSubtree = true;
+
+struct FpStats {
+    int frames = 0, bound = 0, bsp = 0, skins = 0, rejected = 0, allSkins = 0;
+    int faces = 0, cut = 0, ai = 0;
+    float ms = 0, head = 0, before = 0, view = 0, after = 0;
+    unsigned long started = 0;
+};
+static FpStats g_fpStats;
+static void FpPeak(float& peak, float sample) {
+    if (sample > peak) peak = sample;
+}
+static bool FpFinite(const zVEC3& v) {
+    return std::isfinite(v[VX]) && std::isfinite(v[VY]) && std::isfinite(v[VZ]);
+}
+static int FpNodeIndex(zCModel* model, zCModelNodeInst* node) {
+    if (model && node) {
+        for (int i = 0; i < model->nodeList.GetNum(); ++i)
+            if (model->nodeList[i] == node) return i;
+    }
+    return -1;
+}
+static bool FpBound(zCCamera& cam, oCNpc* npc) {
+    return npc && g_fpPose.owner == npc && player == npc && ogame &&
+        ogame->camera == &cam && g_fpPose.host && cam.connectedVob == g_fpPose.host &&
+        CanBindHeadCamera(zCAICamera::current, g_fpPose.host) &&
+        g_head.model && npc->GetModel() == g_head.model &&
+        FpNodeIndex(g_head.model, g_head.node) >= 0;
+}
+
+static void FpResample(zCCamera& cam, oCNpc* npc, bool atBsp) {
+    const zVEC3 head = npc->GetTrafoModelNodeToWorld(g_head.node).GetTranslation();
+    const zVEC3 eye = head + g_fpPose.offset;
+    if (!FpFinite(eye)) return;
+    zCVob* vob = g_fpPose.host;
+    const float gap = eye.Distance(vob->trafoObjToWorld.GetTranslation());
+    const float viewGap = atBsp ? (cam.trafoView * eye).Length() : 0.0f;
+    if (g_monitorEnabled) {
+        FpPeak(g_fpStats.head, head.Distance(g_fpPose.sampledHead));
+        FpPeak(g_fpStats.before, gap);
+        FpPeak(g_fpStats.view, viewGap);
+    }
+    if (!g_fpLate || cam.tremorToggle || vob->isInMovementMode != zCVob::zVOB_MOVE_MODE_NOTINBLOCK)
+        return;
+    zMAT4 desired = g_fpPose.basis;
+    desired.SetTranslation(eye);
+    if (gap > 0.02f) vob->SetTrafoObjToWorld(desired);
+    if (atBsp && (gap > 0.02f || viewGap > 0.05f)) {
+        cam.SetTransform(zCAM_TRAFO_VIEW, desired.InverseLinTrafo());
+        cam.Activate();
+        cam.SetUpFrustum();
+    }
+    if (g_monitorEnabled && atBsp)
+        FpPeak(g_fpStats.after, (cam.trafoView * eye).Length());
+}
+
+using FpBspFn = void(__fastcall*)(zCBspTree*, void*);
+static CInvoke<FpBspFn>* g_fpBspHook = nullptr;
+static void __fastcall FpBspRender(zCBspTree* tree, void* edx) {
+    if (g_nativeFirstPersonActive && ogame && ogame->camera &&
+        zCCamera::activeCam == ogame->camera && player && player->GetHomeWorld() &&
+        tree == &player->GetHomeWorld()->bspTree && FpBound(*ogame->camera, player)) {
+        if (g_monitorEnabled) ++g_fpStats.bsp;
+        FpResample(*ogame->camera, player, true);
+    }
+    static_cast<FpBspFn>(*g_fpBspHook)(tree, edx);
+}
+
+using FpSkinFn = int(__fastcall*)(zCMeshSoftSkin*, zTRenderContext&,
+    const zCArray<zMAT4*>&, zCRenderLightContainer*, float);
+static CInvoke<FpSkinFn>* g_fpSkinHook = nullptr;
+static_assert(sizeof(zCMeshSoftSkin::zTWeightEntry) == 17, "G2A packed weights");
+static_assert(sizeof(zTPMTriangle) == 6 && sizeof(int) == 4, "G2A mesh layout");
+
+struct FpVertex { float head; };
+struct FpSwap {
+    zCArrayAdapt<zTPMTriangle>* list;
+    zTPMTriangle* saved;
+    int count;
+    size_t first;
+};
+struct FpScratch {
+    std::vector<FpVertex> vertices;
+    std::vector<zTPMTriangle> indices;
+    std::vector<FpSwap> swaps;
+};
+static FpScratch g_fpScratch;
+static bool g_fpBusy = false;
+
+// Computes per-vertex weight strictly on BIP01 HEAD and its child bones.
+static bool FpSkinHeadWeights(zCMeshSoftSkin& skin, zCModel& model,
+    const zCArray<zMAT4*>& bones, FpScratch& tmp)
+{
+    const int n = skin.posList.GetNum(), count = bones.GetNum();
+    if (n <= 0 || n > 65536 || !skin.vertWeightStream || !bones.GetArray() || !g_head.node)
+        return false;
+    const int limit = count < 256 ? count : 256;
+    bool headSubtreeBone[256] = {};
+    for (int i = 0; i < limit && i < model.nodeList.GetNum(); ++i)
+        headSubtreeBone[i] = IsHeadSubtreeNode(model.nodeList[i]);
+
+    unsigned char* saved = skin.iterator;
+    int bytes = skin.GetVertWeightStreamSize();
+    skin.iterator = saved;
+    if (bytes < 4 * n || bytes > 64 * 1024 * 1024) return false;
+    const unsigned char* p = skin.vertWeightStream;
+    tmp.vertices.resize(n);
+    for (int v = 0; v < n; ++v) {
+        if (bytes < 4) return false;
+        int num;
+        std::memcpy(&num, p, 4); p += 4; bytes -= 4;
+        if (num < 1 || num > 256 || num > bytes / 17) return false;
+        float head = 0.0f, total = 0.0f;
+        for (int j = 0; j < num; ++j, p += 17, bytes -= 17) {
+            float f[4];
+            std::memcpy(f, p, sizeof(f));
+            const int id = p[16];
+            if (id >= limit || id >= model.nodeList.GetNum() || !bones[id] ||
+                !(f[0] >= 0.0f && f[0] <= 1.001f)) return false;
+            if (headSubtreeBone[id]) head += f[0];
+            total += f[0];
+        }
+        if (!(total > 0.001f)) return false;
+        tmp.vertices[v].head = head / total;
+    }
+    return true;
+}
+
+static bool FpBuildMask(zCMeshSoftSkin& skin, FpScratch& tmp) {
+    tmp.swaps.clear();
+    tmp.indices.clear();
+    if (!skin.subMeshList || skin.numSubMeshes < 1 || skin.numSubMeshes > 1024)
+        return false;
+    int cut = 0;
+    for (int s = 0; s < skin.numSubMeshes; ++s) {
+        auto& sub = skin.subMeshList[s];
+        const int nt = sub.triList.GetNum(), nw = sub.wedgeList.GetNum();
+        if (nt == 0) continue;
+        if (nt < 0 || nt > 1000000 || tmp.indices.size() + nt > 1000000u ||
+            nw < 1 || !sub.triList.GetArray() || !sub.wedgeList.GetArray()) return false;
+        const size_t start = tmp.indices.size();
+        const int oldCut = cut;
+        tmp.indices.resize(start + nt);
+        for (int t = 0; t < nt; ++t) {
+            zTPMTriangle& tri = tmp.indices[start + t];
+            tri = sub.triList[t];
+            const FpVertex* v[3];
+            for (int j = 0; j < 3; ++j) {
+                if (tri.wedge[j] >= nw) return false;
+                const size_t pos = sub.wedgeList[tri.wedge[j]].position;
+                if (pos >= tmp.vertices.size()) return false;
+                v[j] = &tmp.vertices[pos];
+            }
+            const bool boundToHeadSubtree =
+                v[0]->head >= g_fpHeadWeightThreshold &&
+                v[1]->head >= g_fpHeadWeightThreshold &&
+                v[2]->head >= g_fpHeadWeightThreshold;
+            if (boundToHeadSubtree) {
+                tri.wedge[2] = tri.wedge[1] = tri.wedge[0];
+                ++cut;
+            }
+        }
+        if (cut != oldCut)
+            tmp.swaps.push_back({ &sub.triList, sub.triList.GetArray(), nt, start });
+    }
+    if (g_monitorEnabled) {
+        g_fpStats.cut += cut;
+        g_fpStats.faces += static_cast<int>(tmp.indices.size());
+    }
+    return true;
+}
+
+struct FpIndexScope {
+    FpScratch& tmp;
+    explicit FpIndexScope(FpScratch& storage) : tmp(storage) {
+        for (const FpSwap& item : tmp.swaps)
+            item.list->SetArray(tmp.indices.data() + item.first, item.count);
+    }
+    ~FpIndexScope() {
+        for (const FpSwap& item : tmp.swaps)
+            item.list->SetArray(item.saved, item.count);
+    }
+};
+struct FpBusyScope {
+    FpBusyScope() { g_fpBusy = true; }
+    ~FpBusyScope() { g_fpBusy = false; }
+};
+static int __fastcall FpDrawSkin(zCMeshSoftSkin* skin, zTRenderContext& ctx,
+    const zCArray<zMAT4*>& bones, zCRenderLightContainer* lights, float amount)
+{
+    const FpSkinFn draw = static_cast<FpSkinFn>(*g_fpSkinHook);
+    if (g_monitorEnabled) ++g_fpStats.allSkins;
+    if (!g_fpCullHeadSubtree || g_fpBusy || !skin || !player || ctx.vob != player ||
+        !ctx.cam || !g_nativeFirstPersonActive || !FpBound(*ctx.cam, player) ||
+        (ctx.world && ctx.world != player->GetHomeWorld()))
+        return draw(skin, ctx, bones, lights, amount);
+    if (g_monitorEnabled) ++g_fpStats.skins;
+    FpBusyScope busy;
+    FpScratch& tmp = g_fpScratch;
+    bool ok = false;
+    try {
+        ok = FpSkinHeadWeights(*skin, *g_head.model, bones, tmp) && FpBuildMask(*skin, tmp);
+    } catch (...) { ok = false; }
+    if (!ok) {
+        if (g_monitorEnabled) ++g_fpStats.rejected;
+        return draw(skin, ctx, bones, lights, amount);
+    }
+    FpIndexScope mask(tmp);
+    return draw(skin, ctx, bones, lights, amount);
+}
+
+template<class Fn>
+static void FpAttach(CInvoke<Fn>*& hook, uintptr_t addr, Fn replacement) {
+    hook = new CInvoke<Fn>(reinterpret_cast<void*>(addr),
+        reinterpret_cast<void*>(replacement), IVK_NORMAL);
+    if (!CCallBack::IsHooked(const_cast<THookInfo&>(hook->GetHookInfo()))) {
+        delete hook;
+        hook = nullptr;
+    }
+}
+static void FpInstall() {
+    if (g_fpLate) FpAttach(g_fpBspHook, 0x00530080u, &FpBspRender);
+    if (g_fpCullHeadSubtree) FpAttach(g_fpSkinHook, 0x005CEEA0u, &FpDrawSkin);
+    char line[224];
+    std::snprintf(line, sizeof(line),
+        "[FP] late=%d bspHook=%d skinHook=%d cullHead=%d thresh=%.2f\n",
+        int(g_fpLate), int(g_fpBspHook != nullptr), int(g_fpSkinHook != nullptr),
+        int(g_fpCullHeadSubtree), g_fpHeadWeightThreshold);
+    WriteMonitorLine(line);
+}
+static void FpReport() {
+    FpStats& st = g_fpStats;
+    if (!g_monitorEnabled) { st = FpStats(); return; }
+    const unsigned long now = ::GetTickCount();
+    if (!st.started) st.started = now;
+    if (now - st.started < 500) return;
+    char line[384];
+    std::snprintf(line, sizeof(line),
+        "[FP] msMax=%.1f ai=%d frames=%d bound=%d bsp=%d headDeltaMax=%.2f "
+        "vobErrMax=%.2f viewErrMax=%.2f postErrMax=%.2f "
+        "allSkins=%d skins=%d rejected=%d cut=%d/%d\n",
+        st.ms, st.ai, st.frames, st.bound, st.bsp, st.head, st.before,
+        st.view, st.after, st.allSkins, st.skins, st.rejected, st.cut, st.faces);
+    WriteMonitorLine(line);
+    st = FpStats(); st.started = now;
+}
+
+using WorldRenderFunction =
+    void(__fastcall*)(Gothic_II_Addon::zCWorld*, void*, Gothic_II_Addon::zCCamera&);
+static CInvoke<WorldRenderFunction>* g_worldRenderHook = nullptr;
+static const uint32 kWorldRenderAddress = 0x00621700; // zCWorld::Render(zCCamera&)
+
+static void __fastcall Hooked_zCWorld_Render(
+    Gothic_II_Addon::zCWorld* self,
+    void* ignoredEdx,
+    Gothic_II_Addon::zCCamera& camera)
+{
+    if (!g_worldRenderHook)
+        return;
+    WorldRenderFunction original =
+        static_cast<WorldRenderFunction>(*g_worldRenderHook);
+    if (!original)
+        return;
+
+    Gothic_II_Addon::oCNpc* npc = Gothic_II_Addon::player;
+    if (!g_nativeFirstPersonActive || !npc || !ogame || &camera != ogame->camera ||
+        self != npc->GetHomeWorld()) {
+        original(self, ignoredEdx, camera);
+        return;
+    }
+    if (g_monitorEnabled) {
+        ++g_fpStats.frames;
+        if (ztimer) FpPeak(g_fpStats.ms, ztimer->frameTimeFloat);
+    }
+    if (FpBound(camera, npc)) {
+        if (g_monitorEnabled) ++g_fpStats.bound;
+        FpResample(camera, npc, false);
+    }
+    if (!CanBindHeadCamera(zCAICamera::current, camera.connectedVob)) {
+        original(self, ignoredEdx, camera);
+        return;
+    }
+
+    const int showVisual = npc->showVisual ? 1 : 0;
+    const int alphaEnabled = npc->visualAlphaEnabled ? 1 : 0;
+    const float alpha = npc->visualAlpha;
+    Gothic_II_Addon::zCModel* model = npc->GetModel();
+    const int modelVisible = (model && model->isVisible) ? 1 : 0;
+    const int handsOnly = (model && model->m_bDrawHandVisualsOnly) ? 1 : 0;
+
+    ForceBodyVisible(npc);
+    original(self, ignoredEdx, camera);
+    if (player != npc) return;
+    npc->showVisual = showVisual;
+    npc->visualAlphaEnabled = alphaEnabled ? 1 : 0;
+    npc->visualAlpha = alpha;
+    if (model && model == npc->GetModel()) {
+        model->isVisible = modelVisible;
+        model->m_bDrawHandVisualsOnly = handsOnly;
     }
 }
 
@@ -1060,18 +1353,24 @@ static void FinishCameraLeadIn(Gothic_II_Addon::zCAICamera* camera) {
         camera->veloRot = kFinishLeadInVelocity;
 }
 
-// Updates the camera transform right before rendering (when all physics,
-// NPC movement, and bone animations for the current frame have completed).
-static void SyncHeadCameraTransform() {
-    Gothic_II_Addon::zCAICamera* camera =
-        Gothic_II_Addon::zCAICamera::current;
+static void ApplyHeadCamera(
+    Gothic_II_Addon::zCAICamera* camera,
+    Gothic_II_Addon::zCVob* hostVob)
+{
     Gothic_II_Addon::oCNpc* npc = Gothic_II_Addon::player;
-    if (!g_cameraBoundThisFrame || !camera || !camera->camVob || !npc)
-        return;
+    if (camera != zCAICamera::current) return;
+    g_fpPose.owner = nullptr;
+    const bool bind = CanBindHeadCamera(camera, hostVob);
 
-    EnsureHeadModelCache(npc);
-    if (!g_head.node)
+    UpdateHeadVisibility(bind, npc);
+    UpdateBodyAlpha(bind, npc);
+    UpdateFov(bind);
+    UpdateNearClip(bind);
+    if (!bind || !g_head.node) {
+        g_yawValid = false;
+        ResetViewState();
         return;
+    }
 
     FinishCameraLeadIn(camera);
 
@@ -1082,10 +1381,6 @@ static void SyncHeadCameraTransform() {
     Gothic_II_Addon::zCVob* camVob = camera->camVob;
     Gothic_II_Addon::zMAT4 cameraWorld = camVob->trafoObjToWorld;
 
-    // Force-evaluate current-frame skeleton hierarchy transform so even on
-    // low FPS frames the head bone matches the exact rendered mesh position.
-    if (g_head.model)
-        g_head.model->CalcModelBBox3DWorld();
     const Gothic_II_Addon::zMAT4 headWorld =
         npc->GetTrafoModelNodeToWorld(g_head.node);
     const Gothic_II_Addon::zVEC3 headPos = headWorld.GetTranslation();
@@ -1189,31 +1484,19 @@ static void SyncHeadCameraTransform() {
     const Gothic_II_Addon::zVEC3 eyePos =
         basePos + forward * Gothic_II_Addon::zVEC3(forwardDistance);
 
+    if (!FpFinite(eyePos) || !FpFinite(at) || !FpFinite(up)) return;
     cameraWorld.SetRightVector(right);
     cameraWorld.SetUpVector(up);
     cameraWorld.SetAtVector(at);
     cameraWorld.SetTranslation(eyePos);
+    g_fpPose.owner = npc;
+    g_fpPose.host = camVob;
+    g_fpPose.basis = cameraWorld;
+    g_fpPose.sampledHead = headPos;
+    g_fpPose.offset = zVEC3(0.0f, g_cameraHeightOffset, 0.0f) +
+        forward * zVEC3(forwardDistance);
+    if (g_monitorEnabled) ++g_fpStats.ai;
     camVob->SetTrafoObjToWorld(cameraWorld);
-}
-
-static void ApplyHeadCamera(
-    Gothic_II_Addon::zCAICamera* camera,
-    Gothic_II_Addon::zCVob* hostVob)
-{
-    Gothic_II_Addon::oCNpc* npc = Gothic_II_Addon::player;
-    const bool bind = CanBindHeadCamera(camera, hostVob);
-    g_cameraBoundThisFrame = bind;
-
-    UpdateHeadVisibility(bind, npc);
-    UpdateBodyAlpha(bind, npc);
-    UpdateFov(bind);
-    if (!bind || !g_head.node) {
-        g_yawValid = false;
-        ResetViewState();
-        return;
-    }
-
-    SyncHeadCameraTransform();
 }
 
 static void __fastcall Hooked_zCAICamera_DoAI(
@@ -1246,180 +1529,13 @@ static void InstallDoAIHook() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// zCModel::Render hook: Head/Helmet Volume Clipper (DX7 & GD3D11 compatible)
-// ---------------------------------------------------------------------------
-// Cuts away helmets, hoods, collars and beast heads smoothly without jagged
-// polygon deletion:
-// 1. Anchors a head-bone clipping plane (via IDirect3DDevice7::SetClipPlane on
-//    DX7) at the base of the head/neck in BIP01 HEAD space so tilting forward in
-//    combat stances never brings the helmet dome into view.
-// 2. Temporarily raises camera->nearClipZ ONLY for the duration of drawing the
-//    hero's own model (controlled by kNearClipZ slider in Plugin.d), slicing
-//    any protruding visor/snout cleanly in both DX7 and GD3D11 while leaving
-//    world walls & items completely untouched.
-using ModelRenderFunction =
-    int(__fastcall*)(Gothic_II_Addon::zCModel*, void*, Gothic_II_Addon::zTRenderContext&);
-static CInvoke<ModelRenderFunction>* g_modelRenderHook = nullptr;
-static bool g_modelRenderHookTried = false;
-static const uint32 kModelRenderAddress = 0x0057A4E0; // zCModel::Render(zTRenderContext&)
-
-static bool g_isRenderingHeroModel = false;
-
-static int __fastcall Hooked_zCModel_Render(
-    Gothic_II_Addon::zCModel* self,
-    void* ignoredEdx,
-    Gothic_II_Addon::zTRenderContext& renderContext)
-{
-    if (!g_modelRenderHook)
-        return 0;
-    ModelRenderFunction original =
-        static_cast<ModelRenderFunction>(*g_modelRenderHook);
-    if (!original)
-        return 0;
-
-    Gothic_II_Addon::oCNpc* npc = Gothic_II_Addon::player;
-    const bool isHeroModel = g_nativeFirstPersonActive &&
-        g_cameraBoundThisFrame &&
-        npc && self && (npc->GetModel() == self) &&
-        !g_isRenderingHeroModel;
-
-    if (!isHeroModel)
-        return original(self, ignoredEdx, renderContext);
-
-    g_isRenderingHeroModel = true;
-
-    Gothic_II_Addon::zCCamera* cam = renderContext.cam ? renderContext.cam :
-        (Gothic_II_Addon::ogame ? Gothic_II_Addon::ogame->camera : nullptr);
-
-    float savedNearClip = 0.0f;
-    bool modifiedNearClip = false;
-    if (cam && g_nearClipEnabled && g_heroClipDistance > cam->nearClipZ) {
-        savedNearClip = cam->nearClipZ;
-        SetNearClip(cam, g_heroClipDistance);
-        modifiedNearClip = true;
-    }
-
-    // Head-bone anchored clip plane: slices everything above the neck/chin
-    // plane in BIP01 HEAD local space regardless of body lean.
-    bool enabledUserClip = false;
-    if (g_head.node) {
-        const Gothic_II_Addon::zMAT4 headWorld =
-            npc->GetTrafoModelNodeToWorld(g_head.node);
-        const Gothic_II_Addon::zVEC3 headOrigin = headWorld.GetTranslation();
-        Gothic_II_Addon::zVEC3 headUp = headWorld.GetRightVector();
-        if (headUp[VY] < 0.0f) {
-            headUp[VX] = -headUp[VX];
-            headUp[VY] = -headUp[VY];
-            headUp[VZ] = -headUp[VZ];
-        }
-        const float len = std::sqrt(
-            headUp[VX] * headUp[VX] +
-            headUp[VY] * headUp[VY] +
-            headUp[VZ] * headUp[VZ]);
-        if (len > 1e-4f) {
-            headUp[VX] /= len;
-            headUp[VY] /= len;
-            headUp[VZ] /= len;
-
-            const Gothic_II_Addon::zVEC3 planePoint =
-                headOrigin - headUp * 4.0f;
-            const Gothic_II_Addon::zVEC3 keepNormal(
-                -headUp[VX], -headUp[VY], -headUp[VZ]);
-            const float d = -(
-                keepNormal[VX] * planePoint[VX] +
-                keepNormal[VY] * planePoint[VY] +
-                keepNormal[VZ] * planePoint[VZ]);
-
-            const float planeEq[4] = {
-                keepNormal[VX], keepNormal[VY], keepNormal[VZ], d
-            };
-            enabledUserClip = ApplyD3D7UserClipPlane(planeEq, true);
-        }
-    }
-
-    const int result = original(self, ignoredEdx, renderContext);
-
-    if (enabledUserClip)
-        ApplyD3D7UserClipPlane(nullptr, false);
-
-    if (modifiedNearClip && cam)
-        SetNearClip(cam, savedNearClip);
-
-    g_isRenderingHeroModel = false;
-    return result;
-}
-
-static void InstallModelRenderHook() {
-    if (g_modelRenderHook || g_modelRenderHookTried)
-        return;
-    g_modelRenderHookTried = true;
-
-    g_modelRenderHook = new CInvoke<ModelRenderFunction>(
-        reinterpret_cast<void*>(static_cast<uintptr_t>(kModelRenderAddress)),
-        reinterpret_cast<void*>(&Hooked_zCModel_Render),
-        IVK_NORMAL);
-    if (!CCallBack::IsHooked(
-            const_cast<THookInfo&>(g_modelRenderHook->GetHookInfo()))) {
-        delete g_modelRenderHook;
-        g_modelRenderHook = nullptr;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// zCWorld::Render hook (final camera sync + body visibility)
-// ---------------------------------------------------------------------------
-using WorldRenderFunction =
-    void(__fastcall*)(Gothic_II_Addon::zCWorld*, void*, Gothic_II_Addon::zCCamera&);
-static CInvoke<WorldRenderFunction>* g_worldRenderHook = nullptr;
-static const uint32 kWorldRenderAddress = 0x00621700; // zCWorld::Render(zCCamera&)
-
-static void __fastcall Hooked_zCWorld_Render(
-    Gothic_II_Addon::zCWorld* self,
-    void* ignoredEdx,
-    Gothic_II_Addon::zCCamera& camera)
-{
-    if (!g_worldRenderHook)
-        return;
-    WorldRenderFunction original =
-        static_cast<WorldRenderFunction>(*g_worldRenderHook);
-    if (!original)
-        return;
-
-    Gothic_II_Addon::oCNpc* npc = Gothic_II_Addon::player;
-    if (!g_nativeFirstPersonActive || !npc) {
-        original(self, ignoredEdx, camera);
-        return;
-    }
-
-    // Re-sync camera position and orientation right before rendering the world,
-    // guaranteeing zero 1-frame lag behind BIP01 HEAD even during FPS drops.
-    SyncHeadCameraTransform();
-
-    const int showVisual = npc->showVisual ? 1 : 0;
-    const int alphaEnabled = npc->visualAlphaEnabled ? 1 : 0;
-    const float alpha = npc->visualAlpha;
-    Gothic_II_Addon::zCModel* model = npc->GetModel();
-    const int modelVisible = (model && model->isVisible) ? 1 : 0;
-    const int handsOnly = (model && model->m_bDrawHandVisualsOnly) ? 1 : 0;
-
-    ForceBodyVisible(npc);
-    original(self, ignoredEdx, camera);
-    npc->showVisual = showVisual;
-    npc->visualAlphaEnabled = alphaEnabled ? 1 : 0;
-    npc->visualAlpha = alpha;
-    if (model) {
-        model->isVisible = modelVisible;
-        model->m_bDrawHandVisualsOnly = handsOnly;
-    }
-}
-
 static bool g_renderHookTried = false;
 
 static void InstallRenderHook() {
     if (g_worldRenderHook || g_renderHookTried)
         return;
     g_renderHookTried = true;
+    FpInstall();
 
     g_worldRenderHook = new CInvoke<WorldRenderFunction>(
         reinterpret_cast<void*>(static_cast<uintptr_t>(kWorldRenderAddress)),
@@ -1428,6 +1544,7 @@ static void InstallRenderHook() {
     if (!CCallBack::IsHooked(const_cast<THookInfo&>(g_worldRenderHook->GetHookInfo()))) {
         delete g_worldRenderHook;
         g_worldRenderHook = nullptr;
+        WriteMonitorLine("[FP] World::Render hook unavailable\n");
     }
 }
 
@@ -1447,23 +1564,28 @@ static void SetNativeFirstPerson(bool enabled) {
 
     g_pitchDegrees = 0.0f;
     ResetViewState();
+    g_fpPose = FpPose();
+    g_yawValid = false;
     g_nativeFirstPersonActive = enabled;
+    if (!enabled) {
+        UpdateHeadVisibility(false, player);
+        UpdateBodyAlpha(false, player);
+        RestoreFov();
+        RestoreNearClip();
+    }
 }
 
-// Slider options.
 struct SliderSpec {
     float minimum;
     float step;
     int count;
     int defaultIndex;
 };
-static const SliderSpec kHeightSpec = { 8.0f, 1.0f, 7, 3 };       // 8..14, default 11
-static const SliderSpec kNeckSpec = { 11.0f, 1.0f, 10, 4 };        // 11..20, default 15
-static const SliderSpec kForwardSpec = { 1.0f, 1.0f, 6, 2 };       // 1..6, default 3
-static const SliderSpec kFovSpec = { 100.0f, 5.0f, 9, 4 };         // 100..140, default 120
-// Per-hero clip radius (cm): 10..37 cm in 10 steps (default 22 cm).
-// Only affects the player's own mesh during zCModel::Render!
-static const SliderSpec kNearSpec = { 10.0f, 3.0f, 10, 4 };        // 10..37, default 22
+static const SliderSpec kHeightSpec = { 8.0f, 1.0f, 7, 3 };      // 8..14, default 11
+static const SliderSpec kNeckSpec = { 11.0f, 1.0f, 10, 4 };       // 11..20, default 15
+static const SliderSpec kForwardSpec = { 1.0f, 1.0f, 6, 2 };      // 1..6, default 3
+static const SliderSpec kFovSpec = { 100.0f, 5.0f, 9, 4 };        // 100..140, default 120
+static const SliderSpec kNearSpec = { 1.0f, 1.0f, 10, 4 };        // 1..10, default 5
 
 static float SliderValue(float normalized, const SliderSpec& spec) {
     int index = (int)(normalized * (float)spec.count + 0.5f);
@@ -1524,7 +1646,7 @@ int Change_HorizontalFovDegrees(Gothic_II_Addon::zCOptionEntry& entry) {
 }
 
 int Change_NearClipZ(Gothic_II_Addon::zCOptionEntry& entry) {
-    g_heroClipDistance = SliderValue(SliderFromEntry(entry), kNearSpec);
+    g_nearClipZ = SliderValue(SliderFromEntry(entry), kNearSpec);
     g_nearClipEnabled = true;
     return 0;
 }
@@ -1542,8 +1664,11 @@ int Change_XRotationMobParent(Gothic_II_Addon::zCOptionEntry& entry) {
 }
 
 static void ResetLoadState() {
+    g_fpPose = FpPose();
+    g_fpStats = FpStats();
+    g_bodyAlpha = BodyAlphaState();
+    g_yawValid = false;
     g_nativeFirstPersonActive = false;
-    g_cameraBoundThisFrame = false;
     g_pitchDegrees = 0.0f;
     ResetViewState();
     ResetHeadState();
@@ -1567,6 +1692,12 @@ void Game_Init() {
     options->InsertChangeHandler("zFirtsPerson", "XBipRotation", Change_XBipRotation);
     options->InsertChangeHandler("zFirtsPerson", "XRotationMobParent", Change_XRotationMobParent);
 
+    g_fpLate = options->ReadInt("zFirtsPerson", "FPLateCamera", 1) != 0;
+    g_fpCullHeadSubtree = options->ReadInt("zFirtsPerson", "FPCullHeadSubtree", 1) != 0;
+    const int threshPct = options->ReadInt("zFirtsPerson", "FPHeadWeightPct", 50);
+    const int clampedPct = threshPct < 10 ? 10 : (threshPct > 100 ? 100 : threshPct);
+    g_fpHeadWeightThreshold = float(clampedPct) * 0.01f;
+
     g_pluginEnabled = options->ReadInt("zFirtsPerson", "Enabled", 1) != 0;
     g_cameraHeightOffset = LoadSlider("kCameraHeightOffset", kHeightSpec);
     g_neckForwardMaximum = LoadSlider("kNeckForwardMaximum", kNeckSpec);
@@ -1577,9 +1708,9 @@ void Game_Init() {
         (float)LoadChoice("XBipRotation", kYawInfluenceMovementSteps, 1) * 0.1f;
     g_mobsiParent = LoadChoice("XRotationMobParent", kMobsiParentCount, 0);
 
-    g_nearClipEnabled = true;
-    if (options->EntryExists("zFirtsPerson", "kNearClipZ") != 0)
-        g_heroClipDistance = LoadSlider("kNearClipZ", kNearSpec);
+    g_nearClipEnabled = options->EntryExists("zFirtsPerson", "kNearClipZ") != 0;
+    if (g_nearClipEnabled)
+        g_nearClipZ = LoadSlider("kNearClipZ", kNearSpec);
 }
 void Game_Exit() {
     if (g_nativeFirstPersonActive)
@@ -1591,11 +1722,11 @@ void Game_PreLoop() {}
 void Game_Loop() {
     InstallInputHooks();
     InstallDoAIHook();
-    InstallModelRenderHook();
     InstallRenderHook();
 
     g_monitorElapsedSeconds += FrameDeltaTime();
     UpdateMonitorToggle();
+    FpReport();
     if (Gothic_II_Addon::ogame && Gothic_II_Addon::ogame->GetGameWorld())
         MonitorLogFrame(Gothic_II_Addon::player);
 
