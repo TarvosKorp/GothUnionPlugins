@@ -177,6 +177,120 @@ static void SyncDialogFreeYaw(bool dialogActive, float deltaTime) {
     wasDialogActive = dialogActive;
 }
 
+
+// Low-pass state of the horizontal yaw direction.
+static bool g_yawValid = false;
+static float g_yawX = 0.0f;
+static float g_yawZ = 0.0f;
+static float g_yawInfluence = g_yawInfluenceMovement;
+
+// ---------------------------------------------------------------------------
+// Dedicated Dialog Camera & Rotation State (isolated from normal FP & free-look)
+// ---------------------------------------------------------------------------
+static const float kDialogSensitivityScale = 0.5f;
+static const float kDialogMaxAngleDegrees = 50.0f;
+static const float kDialogSmoothTime = 0.14f;
+static const float kDialogZoomFactor = 2.0f;
+
+static float g_dialogYawTarget = 0.0f;
+static float g_dialogYawSmoothed = 0.0f;
+static float g_dialogPitchTarget = 0.0f;
+static float g_dialogPitchSmoothed = 0.0f;
+static bool g_wasInDialog = false;
+
+static Gothic_II_Addon::oCNpc* GetDialogPartner(Gothic_II_Addon::oCNpc* npc) {
+    if (!npc)
+        return nullptr;
+    Gothic_II_Addon::oCNpc* partner = npc->GetTalkingWith();
+    if (partner && partner != npc)
+        return partner;
+    return nullptr;
+}
+
+static bool GetNpcHeadWorldPosition(
+    Gothic_II_Addon::oCNpc* targetNpc,
+    Gothic_II_Addon::zVEC3& outHeadPos)
+{
+    if (!targetNpc)
+        return false;
+    Gothic_II_Addon::zCModel* model = targetNpc->GetModel();
+    if (model) {
+        Gothic_II_Addon::zSTRING headName("BIP01 HEAD");
+        Gothic_II_Addon::zCModelNodeInst* headNode = model->SearchNode(headName);
+        if (!headNode) {
+            Gothic_II_Addon::zSTRING altName("HEAD");
+            headNode = model->SearchNode(altName);
+        }
+        if (headNode) {
+            outHeadPos = targetNpc->GetTrafoModelNodeToWorld(headNode).GetTranslation();
+            return true;
+        }
+    }
+    const Gothic_II_Addon::zVEC3 pos = targetNpc->GetPositionWorld();
+    outHeadPos = pos + Gothic_II_Addon::zVEC3(0.0f, 165.0f, 0.0f);
+    return true;
+}
+
+static void UpdateDialogCameraState(
+    Gothic_II_Addon::oCNpc* npc,
+    bool inDialog,
+    float deltaTime)
+{
+    if (inDialog) {
+        if (!g_wasInDialog) {
+            g_dialogYawTarget = 0.0f;
+            g_dialogYawSmoothed = 0.0f;
+            g_dialogPitchTarget = 0.0f;
+            g_dialogPitchSmoothed = 0.0f;
+            // Ensure normal free-look state cannot carry over into or out of dialog.
+            g_freeYawDegrees = 0.0f;
+            g_freeYawSmoothed = 0.0f;
+            g_lookWeight = 0.0f;
+        }
+
+        if (Gothic_II_Addon::zinput && !MenuOwnsMouse()) {
+            float mx = 0.0f, my = 0.0f, mw = 0.0f;
+            Gothic_II_Addon::zinput->GetMousePos(mx, my, mw);
+            const float stepScale = kMouseDegreesPerUnit * kDialogSensitivityScale;
+
+            float nextYaw = g_dialogYawTarget - mx * stepScale;
+            if (nextYaw < -kDialogMaxAngleDegrees) nextYaw = -kDialogMaxAngleDegrees;
+            if (nextYaw > kDialogMaxAngleDegrees) nextYaw = kDialogMaxAngleDegrees;
+            g_dialogYawTarget = nextYaw;
+
+            float nextPitch = g_dialogPitchTarget + my * stepScale;
+            if (nextPitch < -kDialogMaxAngleDegrees) nextPitch = -kDialogMaxAngleDegrees;
+            if (nextPitch > kDialogMaxAngleDegrees) nextPitch = kDialogMaxAngleDegrees;
+            g_dialogPitchTarget = nextPitch;
+        }
+
+        if (deltaTime <= 0.0f) {
+            g_dialogYawSmoothed = g_dialogYawTarget;
+            g_dialogPitchSmoothed = g_dialogPitchTarget;
+        } else {
+            const float alpha = 1.0f - std::exp(-deltaTime / kDialogSmoothTime);
+            g_dialogYawSmoothed += (g_dialogYawTarget - g_dialogYawSmoothed) * alpha;
+            g_dialogPitchSmoothed += (g_dialogPitchTarget - g_dialogPitchSmoothed) * alpha;
+        }
+        g_wasInDialog = true;
+    } else if (g_wasInDialog) {
+        // Cleanly reset all dialog & free-look state on dialog exit so normal
+        // first-person camera, R lookback, and turning work immediately.
+        g_dialogYawTarget = 0.0f;
+        g_dialogYawSmoothed = 0.0f;
+        g_dialogPitchTarget = 0.0f;
+        g_dialogPitchSmoothed = 0.0f;
+        g_freeYawDegrees = 0.0f;
+        g_freeYawSmoothed = 0.0f;
+        g_lookWeight = 0.0f;
+        g_yawValid = false;
+        g_wasInDialog = false;
+    }
+}
+
+
+
+
 static bool InventoryIsOpen(Gothic_II_Addon::oCNpc* npc) {
     if (!npc)
         return false;
@@ -1522,116 +1636,6 @@ static void FinishCameraLeadIn(Gothic_II_Addon::zCAICamera* camera) {
         camera->veloTrans = kFinishLeadInVelocity;
     if (camera->veloRot < kFinishLeadInVelocity)
         camera->veloRot = kFinishLeadInVelocity;
-}
-
-// Low-pass state of the horizontal yaw direction.
-static bool g_yawValid = false;
-static float g_yawX = 0.0f;
-static float g_yawZ = 0.0f;
-static float g_yawInfluence = g_yawInfluenceMovement;
-
-// ---------------------------------------------------------------------------
-// Dedicated Dialog Camera & Rotation State (isolated from normal FP & free-look)
-// ---------------------------------------------------------------------------
-static const float kDialogSensitivityScale = 0.5f;
-static const float kDialogMaxAngleDegrees = 50.0f;
-static const float kDialogSmoothTime = 0.14f;
-static const float kDialogZoomFactor = 2.0f;
-
-static float g_dialogYawTarget = 0.0f;
-static float g_dialogYawSmoothed = 0.0f;
-static float g_dialogPitchTarget = 0.0f;
-static float g_dialogPitchSmoothed = 0.0f;
-static bool g_wasInDialog = false;
-
-static Gothic_II_Addon::oCNpc* GetDialogPartner(Gothic_II_Addon::oCNpc* npc) {
-    if (!npc)
-        return nullptr;
-    Gothic_II_Addon::oCNpc* partner = npc->GetTalkingWith();
-    if (partner && partner != npc)
-        return partner;
-    return nullptr;
-}
-
-static bool GetNpcHeadWorldPosition(
-    Gothic_II_Addon::oCNpc* targetNpc,
-    Gothic_II_Addon::zVEC3& outHeadPos)
-{
-    if (!targetNpc)
-        return false;
-    Gothic_II_Addon::zCModel* model = targetNpc->GetModel();
-    if (model) {
-        Gothic_II_Addon::zSTRING headName("BIP01 HEAD");
-        Gothic_II_Addon::zCModelNodeInst* headNode = model->SearchNode(headName);
-        if (!headNode) {
-            Gothic_II_Addon::zSTRING altName("HEAD");
-            headNode = model->SearchNode(altName);
-        }
-        if (headNode) {
-            outHeadPos = targetNpc->GetTrafoModelNodeToWorld(headNode).GetTranslation();
-            return true;
-        }
-    }
-    const Gothic_II_Addon::zVEC3 pos = targetNpc->GetPositionWorld();
-    outHeadPos = pos + Gothic_II_Addon::zVEC3(0.0f, 165.0f, 0.0f);
-    return true;
-}
-
-static void UpdateDialogCameraState(
-    Gothic_II_Addon::oCNpc* npc,
-    bool inDialog,
-    float deltaTime)
-{
-    if (inDialog) {
-        if (!g_wasInDialog) {
-            g_dialogYawTarget = 0.0f;
-            g_dialogYawSmoothed = 0.0f;
-            g_dialogPitchTarget = 0.0f;
-            g_dialogPitchSmoothed = 0.0f;
-            // Ensure normal free-look state cannot carry over into or out of dialog.
-            g_freeYawDegrees = 0.0f;
-            g_freeYawSmoothed = 0.0f;
-            g_lookWeight = 0.0f;
-        }
-
-        if (Gothic_II_Addon::zinput && !MenuOwnsMouse()) {
-            float mx = 0.0f, my = 0.0f, mw = 0.0f;
-            Gothic_II_Addon::zinput->GetMousePos(mx, my, mw);
-            const float stepScale = kMouseDegreesPerUnit * kDialogSensitivityScale;
-
-            float nextYaw = g_dialogYawTarget - mx * stepScale;
-            if (nextYaw < -kDialogMaxAngleDegrees) nextYaw = -kDialogMaxAngleDegrees;
-            if (nextYaw > kDialogMaxAngleDegrees) nextYaw = kDialogMaxAngleDegrees;
-            g_dialogYawTarget = nextYaw;
-
-            float nextPitch = g_dialogPitchTarget + my * stepScale;
-            if (nextPitch < -kDialogMaxAngleDegrees) nextPitch = -kDialogMaxAngleDegrees;
-            if (nextPitch > kDialogMaxAngleDegrees) nextPitch = kDialogMaxAngleDegrees;
-            g_dialogPitchTarget = nextPitch;
-        }
-
-        if (deltaTime <= 0.0f) {
-            g_dialogYawSmoothed = g_dialogYawTarget;
-            g_dialogPitchSmoothed = g_dialogPitchTarget;
-        } else {
-            const float alpha = 1.0f - std::exp(-deltaTime / kDialogSmoothTime);
-            g_dialogYawSmoothed += (g_dialogYawTarget - g_dialogYawSmoothed) * alpha;
-            g_dialogPitchSmoothed += (g_dialogPitchTarget - g_dialogPitchSmoothed) * alpha;
-        }
-        g_wasInDialog = true;
-    } else if (g_wasInDialog) {
-        // Cleanly reset all dialog & free-look state on dialog exit so normal
-        // first-person camera, R lookback, and turning work immediately.
-        g_dialogYawTarget = 0.0f;
-        g_dialogYawSmoothed = 0.0f;
-        g_dialogPitchTarget = 0.0f;
-        g_dialogPitchSmoothed = 0.0f;
-        g_freeYawDegrees = 0.0f;
-        g_freeYawSmoothed = 0.0f;
-        g_lookWeight = 0.0f;
-        g_yawValid = false;
-        g_wasInDialog = false;
-    }
 }
 
 static void ApplyHeadCamera(
