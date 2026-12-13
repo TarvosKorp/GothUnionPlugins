@@ -54,16 +54,13 @@ static float g_lookKeyState = 0.0f;
 // Mouse look: pitch, free look and lookback
 // ---------------------------------------------------------------------------
 static const float kMouseDegreesPerUnit = 0.6f;
-static const float kFreeLookScale = 0.35f;
-static const float kInventoryLookScale = 0.06f;
-static const float kMaxMouseDeltaPerFrame = 80.0f;
 static const float kPitchMinDegrees = -85.0f;
 static const float kPitchMaxDegrees = 85.0f;
 static float g_pitchDegrees = 0.0f;
 
 static const float kFreeYawMaxDegrees = 85.0f;
 static const float kFreeYawReturnSpeed = 240.0f; // degrees per second
-static const float kFreeYawSmoothTime = 0.06f;
+static const float kFreeYawSmoothTime = 0.05f;   // like the body yaw filter
 static float g_freeYawDegrees = 0.0f;            // input target
 static float g_freeYawSmoothed = 0.0f;           // applied to the camera
 
@@ -136,6 +133,12 @@ static bool DialogIsActive(Gothic_II_Addon::oCNpc* npc) {
         Gothic_II_Addon::ogame->array_view_visible[
             Gothic_II_Addon::oCGame::GAME_VIEW_CONVERSATION] != 0)
         return true;
+    Gothic_II_Addon::zCAICamera* camera =
+        Gothic_II_Addon::zCAICamera::current;
+    if (camera && camera->dialogCam != nullptr)
+        return true;
+    if (Gothic_II_Addon::oCInformationManager::GetInformationManager().HasFinished() == 0)
+        return true;
     return false;
 }
 
@@ -149,8 +152,28 @@ static bool InventoryIsOpen(Gothic_II_Addon::oCNpc* npc) {
     return npc->GetBodyState() == Gothic_II_Addon::BS_INVENTORY;
 }
 
+// Detects reading a document / book / letter / map on screen.
+// When a document UI opens, the hero's body state often falls back to BS_STAND,
+// while an active zCViewDialog / document view or oCNpc::interactItem (document)
+// or non-menu screen overlay is up.
+static bool DocumentIsOpen(Gothic_II_Addon::oCNpc* npc) {
+    if (!npc)
+        return false;
+    // Check active document / view-dialog modals on screen.
+    if (Gothic_II_Addon::zCViewDialog::GetCurrent() != nullptr)
+        return true;
+    // Check if the hero is holding/interacting with a document item (e.g. ItWr_*)
+    // while the view is paused/modal without a zCMenu.
+    if (npc->interactItem != nullptr) {
+        const int mainFlag = npc->interactItem->mainflag;
+        if (mainFlag == Gothic_II_Addon::ITM_CAT_DOCS)
+            return true;
+    }
+    return false;
+}
+
 static bool ViewIsPaused(Gothic_II_Addon::oCNpc* npc) {
-    return MenuOwnsMouse() && !DialogIsActive(npc);
+    return MenuOwnsMouse() && !DialogIsActive(npc) && !DocumentIsOpen(npc);
 }
 
 static void UpdateMovementState(
@@ -193,16 +216,6 @@ static bool PlayerIsRunning(Gothic_II_Addon::oCNpc* npc) {
     Gothic_II_Addon::oCAniCtrl_Human* anictrl = npc->GetAnictrl();
     return anictrl != nullptr &&
         anictrl->walkmode == Gothic_II_Addon::ANI_WALKMODE_RUN;
-}
-
-static float ClampMouseAxis(float delta) {
-    if (!std::isfinite(delta))
-        return 0.0f;
-    if (delta < -kMaxMouseDeltaPerFrame)
-        return -kMaxMouseDeltaPerFrame;
-    if (delta > kMaxMouseDeltaPerFrame)
-        return kMaxMouseDeltaPerFrame;
-    return delta;
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +465,13 @@ static void MonitorLogFrame(Gothic_II_Addon::oCNpc* npc) {
     WriteMonitorLine(line);
 }
 
+// ---------------------------------------------------------------------------
+// Mouse & View Input
+// ---------------------------------------------------------------------------
+// Restores the exact 1:1 mouse sensitivity of the original plugin
+// (kMouseDegreesPerUnit = 0.6f) for pitch and normal free look, while
+// damping ONLY the inventory/document UI screens where the engine/mouse cursor
+// mode produces ~4-5x raw delta spikes.
 static void UpdateViewInput(
     Gothic_II_Addon::oCNpc* npc,
     float deltaTime)
@@ -467,25 +487,29 @@ static void UpdateViewInput(
     if (!Gothic_II_Addon::zinput)
         return;
 
-    float rawMouseX = 0.0f;
-    float rawMouseY = 0.0f;
+    float mouseX = 0.0f;
+    float mouseY = 0.0f;
     float mouseWheel = 0.0f;
-    Gothic_II_Addon::zinput->GetMousePos(rawMouseX, rawMouseY, mouseWheel);
-
-    const float mouseX = ClampMouseAxis(rawMouseX);
-    const float mouseY = ClampMouseAxis(rawMouseY);
+    Gothic_II_Addon::zinput->GetMousePos(mouseX, mouseY, mouseWheel);
 
     const bool inDialog = DialogIsActive(npc);
     const bool inInventory = InventoryIsOpen(npc);
+    const bool inDocument = DocumentIsOpen(npc);
 
-    const float pitchScale = inInventory ? kInventoryLookScale : kFreeLookScale;
-    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit * pitchScale;
+    // In inventory / document screens, Gothic switches mouse handling so
+    // GetMousePos returns ~4x larger deltas per pixel than in 3D mouselook.
+    // Scaling by 0.25f there matches the exact 1:1 3D sensitivity without
+    // making it sluggish.
+    const float uiScale = (inInventory || inDocument) ? 0.25f : 1.0f;
+
+    float next = g_pitchDegrees + mouseY * kMouseDegreesPerUnit * uiScale;
     if (next < kPitchMinDegrees) next = kPitchMinDegrees;
     if (next > kPitchMaxDegrees) next = kPitchMaxDegrees;
     g_pitchDegrees = next;
 
     const bool lookTarget =
-        !inDialog && !inInventory && LookKeyDown() && PlayerIsRunning(npc);
+        !inDialog && !inInventory && !inDocument &&
+        LookKeyDown() && PlayerIsRunning(npc);
     if (deltaTime <= 0.0f) {
         g_lookWeight = lookTarget ? 1.0f : 0.0f;
     }
@@ -505,25 +529,27 @@ static void UpdateViewInput(
     const bool weaponDrawn =
         weaponMode != Gothic_II_Addon::NPC_WEAPON_NONE;
 
-    // Keep horizontal free look locked in dialogue (consistent behavior while
-    // speaking/silent), while armed/in combat, during locomotion, or while
-    // picking up items. Allow free look in inventory (with reduced sensitivity)
-    // and when holding R at rest with no weapon drawn.
-    const bool freeLookLocked = inDialog || weaponDrawn ||
-        (!inInventory && !interfacePause &&
-         (BodyStateIsLocomotion(bodyState) ||
-          BodyStateIsCombat(bodyState) ||
-          pickup));
+    // Free look is unlocked in:
+    // - Dialogue (both while speaking and while silent/waiting for choice)
+    // - Inventory
+    // - Reading documents / books / maps
+    // - Any non-blacklisted state (mobsi, sitting, casting, etc.)
+    // - Holding R at rest with no weapon drawn
+    // Free look stays locked when armed/in combat or during locomotion/pickup.
+    const bool freeLookBlacklisted = !inDialog && !inInventory && !inDocument &&
+        !interfacePause &&
+        (weaponDrawn ||
+         BodyStateIsLocomotion(bodyState) ||
+         BodyStateIsCombat(bodyState) ||
+         pickup);
     const bool manualLook = LookKeyDown() && !moving && !weaponDrawn &&
         !inDialog && !npc->IsDead();
     const bool freeLook = g_lookWeight <= 0.0f &&
-        (!freeLookLocked || manualLook);
+        (manualLook || !freeLookBlacklisted);
 
     if (freeLook) {
-        const float yawScale =
-            inInventory ? kInventoryLookScale : kFreeLookScale;
         float yaw =
-            g_freeYawDegrees - mouseX * kMouseDegreesPerUnit * yawScale;
+            g_freeYawDegrees - mouseX * kMouseDegreesPerUnit * uiScale;
         if (yaw < -kFreeYawMaxDegrees) yaw = -kFreeYawMaxDegrees;
         if (yaw > kFreeYawMaxDegrees) yaw = kFreeYawMaxDegrees;
         g_freeYawDegrees = yaw;
@@ -708,7 +734,6 @@ static void RestoreHiddenAttachments() {
     g_hiddenAttachments.clear();
 }
 
-// Returns true if candidate is BIP01 HEAD or one of its child/descendant bones.
 static bool IsNodeAtOrBelow(
     Gothic_II_Addon::zCModelNodeInst* candidate,
     Gothic_II_Addon::zCModelNodeInst* ancestor)
@@ -1055,7 +1080,6 @@ struct FpScratch {
 static FpScratch g_fpScratch;
 static bool g_fpBusy = false;
 
-// Computes per-vertex weight strictly on BIP01 HEAD and its child bones.
 static bool FpSkinHeadWeights(zCMeshSoftSkin& skin, zCModel& model,
     const zCArray<zMAT4*>& bones, FpScratch& tmp)
 {
