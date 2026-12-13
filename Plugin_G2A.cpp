@@ -142,20 +142,20 @@ static bool LookKeyDown() {
     return g_lookKeyState > 0.5f;
 }
 
-static bool DialogIsActive(Gothic_II_Addon::oCNpc* npc) {
-    if (npc && npc->GetTalkingWith() != nullptr)
+static bool FullDialogIsActive(Gothic_II_Addon::oCNpc* npc) {
+    if (!npc || npc->GetTalkingWith() == nullptr)
+        return false;
+    if (Gothic_II_Addon::oCInformationManager::GetInformationManager().HasFinished() == 0)
         return true;
     if (Gothic_II_Addon::ogame &&
         Gothic_II_Addon::ogame->array_view_visible[
             Gothic_II_Addon::oCGame::GAME_VIEW_CONVERSATION] != 0)
         return true;
-    Gothic_II_Addon::zCAICamera* camera =
-        Gothic_II_Addon::zCAICamera::current;
-    if (camera && camera->dialogCam != nullptr)
-        return true;
-    if (Gothic_II_Addon::oCInformationManager::GetInformationManager().HasFinished() == 0)
-        return true;
     return false;
+}
+
+static bool DialogIsActive(Gothic_II_Addon::oCNpc* npc) {
+    return FullDialogIsActive(npc);
 }
 
 static void SyncDialogFreeYaw(bool dialogActive, float deltaTime) {
@@ -188,7 +188,8 @@ static float g_yawInfluence = g_yawInfluenceMovement;
 // Dedicated Dialog Camera & Rotation State (isolated from normal FP & free-look)
 // ---------------------------------------------------------------------------
 static const float kDialogSensitivityScale = 0.5f;
-static const float kDialogMaxAngleDegrees = 20.0f;
+static const float kDialogMaxAngleDegrees = 5.0f;
+static const float kDialogPitchDownOffsetDegrees = 8.0f;
 static const float kDialogSmoothTime = 0.14f;
 static const float kDialogBlendTime = 0.45f;
 static const float kDialogZoomFactor = 2.0f;
@@ -1858,9 +1859,11 @@ static void ApplyHeadCamera(
 
         // Pitch in the same sign convention as normal FP camera so normals,
         // culling, and screen orientation stay completely normal.
+        // Positive pitch angle points downward (-sin(pitch) in Y).
         const float aimPitchRad = -std::asin(
             aimDir[VY] < -0.95f ? -0.95f : (aimDir[VY] > 0.95f ? 0.95f : aimDir[VY]));
-        const float dlgPitchRad = aimPitchRad + (g_dialogPitchSmoothed * kPiValue / 180.0f);
+        const float dlgPitchRad = aimPitchRad +
+            ((g_dialogPitchSmoothed + kDialogPitchDownOffsetDegrees) * kPiValue / 180.0f);
         const float dpCs = std::cos(dlgPitchRad);
         const float dpSn = std::sin(dlgPitchRad);
 
