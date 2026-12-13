@@ -1929,8 +1929,10 @@ static void ApplyHeadCamera(
     g_fpPose.host = camVob;
     g_fpPose.basis = cameraWorld;
     g_fpPose.sampledHead = headPos;
+    const float activeForwardDistance =
+        (dialogBlend > 0.0f) ? g_cameraForwardOffset : fpForwardDistance;
     g_fpPose.offset = zVEC3(0.0f, g_cameraHeightOffset, 0.0f) +
-        forward * zVEC3(forwardDistance);
+        forward * zVEC3(activeForwardDistance);
     if (g_monitorEnabled) ++g_fpStats.ai;
     camVob->SetTrafoObjToWorld(cameraWorld);
 }
