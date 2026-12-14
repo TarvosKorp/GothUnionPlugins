@@ -30,9 +30,15 @@ instance MENU_SAMPLEPLUGIN_SETTINGS(C_MENU_DEF)
 {
   backpic   = MENU_BACK_PIC;
   items[0]  = "zMiniPlugs:MENUITEM_HEADLINE";
-  items[1]  = "zMiniPlugs:MENUITEM_ENABLED";
-  items[2]  = "zMiniPlugs:MENUITEM_ENABLED_CHOICE";
-  items[3]  = "UNION_MENUITEM_BACK";
+  items[1]  = "zMiniPlugs:MENUITEM_IMMORTALOFF";
+  items[2]  = "zMiniPlugs:MENUITEM_IMMORTALOFF_CHOICE";
+  items[3]  = "zMiniPlugs:MENUITEM_CCONTROL";
+  items[4]  = "zMiniPlugs:MENUITEM_CCONTROL_CHOICE";
+  items[5]  = "zMiniPlugs:MENUITEM_CWINDOW";
+  items[6]  = "zMiniPlugs:MENUITEM_CWINDOW_CHOICE";
+  items[7]  = "zMiniPlugs:MENUITEM_CMARVIN";
+  items[8]  = "zMiniPlugs:MENUITEM_CMARVIN_CHOICE";
+  items[9]  = "UNION_MENUITEM_BACK";
   flags     = flags | MENU_SHOW_INFO;
 };
 
@@ -76,23 +82,97 @@ instance C_MENUITEM_CHOICE_BASE(C_MENU_ITEM_DEF)
   flags    = flags | IT_TXT_CENTER;
 };
 
-instance MENUITEM_ENABLED(C_MENU_ITEM)
+// ---- ImmortalOff ----
+instance MENUITEM_IMMORTALOFF(C_MENU_ITEM)
 {
   C_MENU_ITEM_TEXT_BASE();
   posy += MENU_DY;
-  text[0] = Str_GetLocalizedString(
-    "Включение плагина",
-    "Plugin enabled",
-    "Plugin aktiviert",
-    "Wtyczka włączona"
-  );
+  text[0] = "ImmortalOff";
 };
 
-instance MENUITEM_ENABLED_CHOICE(C_MENU_ITEM_DEF)
+instance MENUITEM_IMMORTALOFF_CHOICE(C_MENU_ITEM_DEF)
 {
   C_MENUITEM_CHOICE_BASE();
   posy += MENU_DY;
-  onchgsetoption        = "Enabled";
+  onchgsetoption        = "ImmortalOff";
+  onchgsetoptionsection = SECTION;
+  text[0] = Str_GetLocalizedString(
+    "выкл|вкл",
+    "off|on",
+    "aus|an",
+    "wył.|wł."
+  );
+};
+
+// ---- cControl ----
+instance MENUITEM_CCONTROL(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy += MENU_DY;
+  posy += MENU_DY;
+  text[0] = "cControl";
+};
+
+instance MENUITEM_CCONTROL_CHOICE(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_CHOICE_BASE();
+  posy += MENU_DY;
+  posy += MENU_DY;
+  onchgsetoption        = "cControl";
+  onchgsetoptionsection = SECTION;
+  text[0] = Str_GetLocalizedString(
+    "выкл|вкл",
+    "off|on",
+    "aus|an",
+    "wył.|wł."
+  );
+};
+
+// ---- cWindow ----
+instance MENUITEM_CWINDOW(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy += MENU_DY;
+  posy += MENU_DY;
+  posy += MENU_DY;
+  text[0] = "cWindow";
+};
+
+instance MENUITEM_CWINDOW_CHOICE(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_CHOICE_BASE();
+  posy += MENU_DY;
+  posy += MENU_DY;
+  posy += MENU_DY;
+  onchgsetoption        = "cWindow";
+  onchgsetoptionsection = SECTION;
+  text[0] = Str_GetLocalizedString(
+    "выкл|вкл",
+    "off|on",
+    "aus|an",
+    "wył.|wł."
+  );
+};
+
+// ---- cMarvin ----
+instance MENUITEM_CMARVIN(C_MENU_ITEM)
+{
+  C_MENU_ITEM_TEXT_BASE();
+  posy += MENU_DY;
+  posy += MENU_DY;
+  posy += MENU_DY;
+  posy += MENU_DY;
+  text[0] = "cMarvin";
+};
+
+instance MENUITEM_CMARVIN_CHOICE(C_MENU_ITEM_DEF)
+{
+  C_MENUITEM_CHOICE_BASE();
+  posy += MENU_DY;
+  posy += MENU_DY;
+  posy += MENU_DY;
+  posy += MENU_DY;
+  onchgsetoption        = "cMarvin";
   onchgsetoptionsection = SECTION;
   text[0] = Str_GetLocalizedString(
     "выкл|вкл",
