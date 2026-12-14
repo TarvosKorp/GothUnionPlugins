@@ -8,14 +8,6 @@
 //                 cheat window    — как F3 в marvin-mode (переключение оконного режима)
 //                 cheat resurrect — воскресить мёртвого NPC в фокусе (или мёртвого ГГ)
 //                 cheat marvin    — переключатель части клавиш marvin-mode без самого marvin-mode
-//
-// Принцип «marvin без marvin»: на мгновение выставляем ogame->game_testmode = 1,
-// вызываем штатный oCGame::HandleEvent(клавиша) и возвращаем game_testmode на место.
-//
-// Команды консоли мы НЕ регистрируем через zcon->AddEvalFunc (с ней переставали работать
-// другие команды). Вместо этого следим за строкой ввода консоли (zcon->instr): когда
-// после Enter она очистилась, а текст был нашей командой — выполняем её. Движок
-// при этом может показать «команда неизвестна» — это нормально.
 
 namespace GOTHIC_ENGINE {
 
@@ -106,8 +98,8 @@ static void PressJ() {
 }
 
 // ---- cheat resurrect ----
-// Мёртвый = HP <= 0. HP = 1, очистка очереди событий, BS_LIE, анимация Fallen (если был Dead)
-// или FallenB (если был DeadB), нейтральное лицо.
+// Выводит цель из ZS_DEAD / ZS_DEAD_LOOP, возвращает управление / распорядок дня
+// и проигрывает подъём с земли из лежачего положения.
 static bool ResurrectFocus() {
     if (!player) return false;
 
@@ -129,9 +121,21 @@ static bool ResurrectFocus() {
     if (ac)
         deadB = ac->IsStateAniActive(ac->s_dead2) != 0;
 
-    target->attribute[0] = 1;             // NPC_ATR_HITPOINTS
-    target->ClearEM();                    // старые сообщения (всё что осталось от смерти)
-    target->SetBodyState(MINI_BS_LIE);    // иначе игра считает его BS_DEAD
+    target->attribute[0] = 1;           // NPC_ATR_HITPOINTS
+    target->ClearEM();                  // очищаем очередь событий смерти
+    target->SetBodyState(MINI_BS_LIE);  // сбрасываем BS_DEAD -> BS_LIE
+
+    // Останавливаем цикл ZS_DEAD / ZS_DEAD_LOOP и запускаем штатное состояние живого персонажа
+    target->state.ClearAIState();
+    if (target == player) {
+        if (ac) {
+            ac->SetPhysicsEnabled(1);
+            ac->SearchStandAni(0);
+        }
+        target->SetMovLock(0);
+    } else {
+        target->state.StartRtnState(1);
+    }
 
     if (ac && model)
         model->StartAni(deadB ? ac->s_fallenb : ac->s_fallen, 0);
@@ -143,8 +147,6 @@ static bool ResurrectFocus() {
 }
 
 // ---- cheat control: отложенное нажатие O ----
-// MarvinHelper блокирует персонажа, пока открыта консоль, поэтому: прячем консоль,
-// ждём несколько кадров и только тогда нажимаем O.
 static void ProcessPendingControl() {
     if (!g_controlPending) return;
 
@@ -162,7 +164,12 @@ static void ProcessPendingControl() {
 
 // ================= Опрос клавиш (cheat marvin) =================
 static void RunConsole(const char* cmdText) {
-    if (zcon) zcon->Eval(cmdText);
+    if (!zcon) return;
+    // Для отладочных команд консоли (edit, kill, toggle desktop) движок требует game_testmode = 1
+    int oldMode = ogame ? ogame->game_testmode : 0;
+    if (ogame) ogame->game_testmode = 1;
+    zcon->Eval(cmdText);
+    if (ogame) ogame->game_testmode = oldMode;
 }
 
 // Клавиша с автоповтором при удержании (K, F8). Возвращает true, если клавиша активна.
@@ -189,10 +196,7 @@ static void ProcessMarvinKeys() {
     // При открытой консоли буквы — это ввод текста.
     if (zcon && zcon->IsVisible()) return;
 
-    // Если настоящий marvin-mode уже включён, штатные клавиши движок обработает сам,
-    // мы делаем только своё.
     bool engineHandles = ogame->game_testmode != 0;
-
     bool alt = zKeyPressed(KEY_LMENU) || zKeyPressed(KEY_RMENU);
 
     if (alt) {
@@ -288,37 +292,28 @@ static bool RunMiniCommand(const char* cmdBuf) {
     return false;
 }
 
-// Слежение за строкой ввода консоли: команда считается введённой, когда был нажат Enter
-// и строка очистилась.
-static char g_prevInstr[128] = "";
-static char g_pendingCmd[128] = "";
-static int  g_pendingAge = 0;
+// Хук на zCConsole::Evaluate: перехватываем свои команды ДО того, как движок
+// пойдёт в свои парсеры и выведет "Unknown command", а остальные отдаём оригиналу.
+int __fastcall Hook_zCConsole_Evaluate(zCConsole* _this, void* _edx, const zSTRING& in);
+CInvoke<int(__fastcall*)(zCConsole*, void*, const zSTRING&)> Ivk_zCConsole_Evaluate(
+    ZenDef(0x006D9240, 0x007119D0, 0x007200B0, 0x00784860),
+    Hook_zCConsole_Evaluate,
+    IVK_AUTO
+);
 
-static void PollConsoleInput() {
-    if (!zcon) return;
-
-    char cur[128];
-    NormalizeCommand(zcon->instr.ToChar(), cur, sizeof(cur));
-
-    bool enter = zinput && (zKeyToggled(KEY_RETURN) || zKeyToggled(KEY_NUMPADENTER));
-
-    if (enter) {
-        if (cur[0])
-            { strncpy_s(g_pendingCmd, cur, _TRUNCATE); g_pendingAge = 0; }
-        else if (g_prevInstr[0])
-            { strncpy_s(g_pendingCmd, g_prevInstr, _TRUNCATE); g_pendingAge = 0; }
-    }
-
-    if (g_pendingCmd[0]) {
-        if (!cur[0]) {
-            RunMiniCommand(g_pendingCmd);
-            g_pendingCmd[0] = 0;
-        } else if (++g_pendingAge > 5) {
-            g_pendingCmd[0] = 0;
+int __fastcall Hook_zCConsole_Evaluate(zCConsole* _this, void* _edx, const zSTRING& in) {
+    if (g_consoleAdds) {
+        char cmdBuf[128];
+        NormalizeCommand(in.ToChar(), cmdBuf, sizeof(cmdBuf));
+        if (RunMiniCommand(cmdBuf)) {
+            if (_this) {
+                _this->instr.Clear();
+                _this->Hide();
+            }
+            return 1;
         }
     }
-
-    strncpy_s(g_prevInstr, cur, _TRUNCATE);
+    return Ivk_zCConsole_Evaluate(_this, _edx, in);
 }
 
 // Подсказки для автодополнения (один раз на объект консоли). Функции в консоль не добавляем.
@@ -336,16 +331,12 @@ static void EnsureConsoleHints() {
 }
 
 // ================= Опции =================
-// Если ключа нет в ini, меню показывало «выкл», пока плагин считал опцию включённой.
-// Записываем значение по умолчанию, чтобы меню и плагин совпадали.
 static bool ReadOptionWithDefault(const char* name, int defaultValue) {
     if (!zoptions->EntryExists("zMiniPlugs", name))
         zoptions->WriteInt("zMiniPlugs", name, defaultValue, 0);
     return zoptions->ReadInt("zMiniPlugs", name, defaultValue) != 0;
 }
 
-// Опции перечитываются раз в несколько кадров, поэтому переключение в меню
-// применяется в той же сессии без перезапуска.
 static void PollOptions() {
     static int counter = 0;
     if (!zoptions || ++counter < 30) return;
@@ -391,7 +382,6 @@ void Game_Loop() {
         StripImmortalFlag();
 
     if (g_consoleAdds) {
-        PollConsoleInput();
         ProcessPendingControl();
         if (g_marvinKeysOn)
             ProcessMarvinKeys();
@@ -414,7 +404,6 @@ void Game_SaveEnd() {
 }
 
 void LoadBegin() {
-    // Мир будет заменён: старые указатели больше недействительны.
     g_strippedNpcs.DeleteList();
     g_controlPending = false;
 }
