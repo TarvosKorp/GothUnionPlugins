@@ -97,6 +97,49 @@ static void PressJ() {
     PressMarvinKey(KEY_J);
 }
 
+// ---- Отложенный возврат NPC к распорядку дня ----
+// После воскрешения даём NPC проиграть подъём с земли (s_fallen / s_fallenb -> T_FALLEN_2_STAND)
+// и только потом запускаем его распорядок (StartRtnState).
+struct MiniDelayedRtn {
+    oCNpc* npc;
+    int    frames;
+};
+
+static const int MINI_RTN_DELAY_FRAMES = 45;
+static const int MINI_MAX_DELAYED      = 16;
+static MiniDelayedRtn g_delayedRtns[MINI_MAX_DELAYED];
+static int g_delayedCount = 0;
+
+static void QueueDelayedRtn(oCNpc* npc) {
+    for (int i = 0; i < g_delayedCount; i++) {
+        if (g_delayedRtns[i].npc == npc) {
+            g_delayedRtns[i].frames = MINI_RTN_DELAY_FRAMES;
+            return;
+        }
+    }
+    if (g_delayedCount >= MINI_MAX_DELAYED) return;
+    g_delayedRtns[g_delayedCount].npc    = npc;
+    g_delayedRtns[g_delayedCount].frames = MINI_RTN_DELAY_FRAMES;
+    g_delayedCount++;
+}
+
+static void ProcessDelayedRtns() {
+    for (int i = 0; i < g_delayedCount; ) {
+        if (--g_delayedRtns[i].frames > 0) {
+            i++;
+            continue;
+        }
+
+        oCNpc* npc = g_delayedRtns[i].npc;
+        g_delayedRtns[i] = g_delayedRtns[g_delayedCount - 1];
+        g_delayedCount--;
+
+        // Если NPC снова убили, распорядок не запускаем
+        if (npc && npc->attribute[0] > 0)
+            npc->state.StartRtnState(1);
+    }
+}
+
 // ---- cheat resurrect ----
 // Выравнивает персонажа вертикально (сбрасывает наклон по склону после смерти),
 // выводит из ZS_DEAD / ZS_DEAD_LOOP, запускает плавный подъём через s_fallen / s_fallenb
@@ -125,10 +168,8 @@ static bool ResurrectFocus() {
     // 1. Восстанавливаем выравнивание тела по вертикали (сбрасываем наклон по нормали склона)
     target->ResetXZRotationsWorld();
     target->SetPhysicsEnabled(1);
-    if (ac) {
+    if (ac)
         ac->SetPhysicsEnabled(1);
-        ac->SetConfigDoWallSliding(1);
-    }
 
     // 2. Восстанавливаем здоровье, сбрасываем BS_DEAD и цикл ZS_DEAD_LOOP
     target->attribute[0] = 1;           // NPC_ATR_HITPOINTS
@@ -141,13 +182,10 @@ static bool ResurrectFocus() {
         model->StartAni(deadB ? ac->s_fallenb : ac->s_fallen, 0);
 
     // 4. Возвращаем управление (ГГ) или ставим в очередь переход к распорядку дня (NPC)
-    if (target == player) {
+    if (target == player)
         target->SetMovLock(0);
-    } else {
-        oCMsgState* msgState = new oCMsgState(oCMsgState::EV_STARTSTATE, 0);
-        msgState->func = 0; // 0 = стандартный распорядок дня (Daily Routine)
-        target->GetEM()->OnMessage(msgState, target);
-    }
+    else
+        QueueDelayedRtn(target);
 
     // После смерти остаётся «испуганное» лицо — возвращаем нейтральное
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
@@ -396,6 +434,7 @@ void Game_PreLoop() {}
 void Game_Loop() {
     PollOptions();
     EnsureConsoleHints();
+    ProcessDelayedRtns();
 
     if (g_immortalOff)
         StripImmortalFlag();
@@ -425,6 +464,7 @@ void Game_SaveEnd() {
 void LoadBegin() {
     g_strippedNpcs.DeleteList();
     g_controlPending = false;
+    g_delayedCount = 0;
 }
 void LoadEnd() {
     EnsureConsoleHints();
