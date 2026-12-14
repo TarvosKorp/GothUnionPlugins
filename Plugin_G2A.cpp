@@ -18,16 +18,24 @@ namespace GOTHIC_ENGINE {
 static bool g_immortalOff = true;
 static bool g_consoleAdds = true;
 
-// ---- состояние «cheat marvin» ----
-static bool g_marvinKeysOn  = false;
-static bool g_freeCam       = false;
-static int  g_freeCamPrevMode = 0;
+// ---- состояние «cheat marvin» / «cheat control» ----
+static bool g_marvinKeysOn   = false;
+static bool g_controlPending = false;
+static int  g_controlWait    = 0;
 
 // Бит NPC_FLAG_IMMORTAL (в Constants.d: 1 << 1, т.е. flags = 2)
 static const int MINI_NPC_FLAG_IMMORTAL = 1 << 1;
 
+// BS_LIE из oNpc.h (упавший / лежащий)
+static const int MINI_BS_LIE = 12;
+
 // NPC, у которых мы сняли бессмертие (чтобы можно было вернуть)
 static zCArray<oCNpc*> g_strippedNpcs;
+
+// Сообщения в отладочное окно Union (SystemPack.ini: [CORE] ShowDebugWindow = true)
+static void MiniLog(const char* text) {
+    cmd << "[zMiniPlugs] " << text << endl;
+}
 
 // ================= ImmortalOff =================
 static void StripImmortalFlag() {
@@ -73,34 +81,6 @@ static void PressMarvinKey(int key) {
     ogame->game_testmode = oldMode;
 }
 
-// ---- свободная камера (F6) ----
-// Движение свободной камеры движок разрешает только при game_testmode != 0,
-// поэтому пока камера свободна, держим game_testmode = 1 каждый кадр.
-static void EnterFreeCam() {
-    if (!ogame || g_freeCam) return;
-    g_freeCamPrevMode = ogame->game_testmode;
-    g_freeCam = true;
-}
-
-static void LeaveFreeCam() {
-    if (!g_freeCam) return;
-    g_freeCam = false;
-    if (ogame) ogame->game_testmode = g_freeCamPrevMode;
-}
-
-static void EnforceFreeCam() {
-    if (g_freeCam && ogame)
-        ogame->game_testmode = 1;
-}
-
-static void DisableMarvinKeys() {
-    g_marvinKeysOn = false;
-    if (g_freeCam) {
-        LeaveFreeCam();
-        PressMarvinKey(KEY_F4);
-    }
-}
-
 // ---- J: распорядок дня. Без фокуса — спрятать информацию. ----
 static void PressJ() {
     if (!ogame) return;
@@ -113,7 +93,8 @@ static void PressJ() {
 }
 
 // ---- cheat resurrect ----
-// Мёртвый = HP <= 0. Делаем HP = 1 и запускаем анимацию s_fallen.
+// Мёртвый = HP <= 0. Делаем HP = 1, BS_LIE и анимацию Fallen (если был Dead)
+// или FallenB (если был DeadB).
 static bool ResurrectFocus() {
     if (!player) return false;
 
@@ -127,19 +108,45 @@ static bool ResurrectFocus() {
     }
     if (!target) return false;
 
-    target->attribute[0] = 1; // NPC_ATR_HITPOINTS
-
     oCAniCtrl_Human* ac = target->anictrl;
     zCModel* model = target->GetModel();
+
+    // Какая анимация смерти активна (читаем ДО изменения состояния)
+    bool deadB = false;
+    if (ac)
+        deadB = ac->IsStateAniActive(ac->s_dead2) != 0;
+
+    target->attribute[0] = 1;             // NPC_ATR_HITPOINTS
+    target->SetBodyState(MINI_BS_LIE);    // иначе игра считает его BS_DEAD
+
     if (ac && model)
-        model->StartAni(ac->s_fallen, 0);
+        model->StartAni(deadB ? ac->s_fallenb : ac->s_fallen, 0);
 
     return true;
 }
 
+// ---- cheat control: отложенное нажатие O ----
+// Если вселяться при открытой консоли, персонаж остаётся заблокированным
+// (консоль блокирует героя), и после возврата этот NPC не реагирует. Поэтому:
+// прячем консоль, ждём несколько кадров и только тогда нажимаем O.
+static void ProcessPendingControl() {
+    if (!g_controlPending) return;
+
+    if (zcon && zcon->IsVisible()) {
+        zcon->Hide();
+        g_controlWait = 0;
+        return;
+    }
+
+    if (++g_controlWait < 3) return;
+
+    g_controlPending = false;
+    PressMarvinKey(KEY_O);
+}
+
 // ================= Опрос клавиш (cheat marvin) =================
-static void RunConsole(const char* cmd) {
-    if (zcon) zcon->Eval(cmd);
+static void RunConsole(const char* cmdText) {
+    if (zcon) zcon->Eval(cmdText);
 }
 
 static void ProcessMarvinKeys() {
@@ -148,8 +155,8 @@ static void ProcessMarvinKeys() {
     // При открытой консоли буквы — это ввод текста.
     if (zcon && zcon->IsVisible()) return;
 
-    // Если game_testmode уже включён (настоящий marvin или свободная камера),
-    // штатные клавиши движок обработает сам, мы делаем только своё.
+    // Если настоящий marvin-mode уже включён, штатные клавиши движок обработает сам,
+    // мы делаем только своё.
     bool engineHandles = ogame->game_testmode != 0;
 
     bool alt = zKeyPressed(KEY_LMENU) || zKeyPressed(KEY_RMENU);
@@ -172,17 +179,7 @@ static void ProcessMarvinKeys() {
         return;
     }
 
-    // Обычные клавиши — со своими поправками для F4, F6, J
-    if (zKeyToggled(KEY_F4)) {
-        LeaveFreeCam();
-        PressMarvinKey(KEY_F4);
-        return;
-    }
-    if (zKeyToggled(KEY_F6)) {
-        PressMarvinKey(KEY_F6);
-        EnterFreeCam();
-        return;
-    }
+    // J — со своей поправкой (без фокуса прячет информацию)
     if (zKeyToggled(KEY_J)) {
         PressJ();
         return;
@@ -190,8 +187,8 @@ static void ProcessMarvinKeys() {
 
     if (engineHandles) return;
 
-    static const int keys[] = { KEY_F5, KEY_F8, KEY_F9, KEY_G, KEY_K, KEY_O };
-    for (int i = 0; i < 6; i++)
+    static const int keys[] = { KEY_F4, KEY_F5, KEY_F6, KEY_F8, KEY_F9, KEY_G, KEY_K, KEY_O };
+    for (int i = 0; i < 8; i++)
         if (zKeyToggled(keys[i]))
             PressMarvinKey(keys[i]);
 }
@@ -216,59 +213,63 @@ static void NormalizeCommand(const char* src, char* dst, int dstSize) {
 }
 
 // Возвращает 1, если команда обработана нами; 0 — пусть смотрит следующая функция.
-static int MiniConsoleEval(const zSTRING& in, zSTRING& msg) {
+static int __cdecl MiniConsoleEval(const zSTRING& in, zSTRING& msg) {
     if (!g_consoleAdds) return 0;
 
-    char cmd[128];
-    NormalizeCommand(in.ToChar(), cmd, sizeof(cmd));
+    char cmdBuf[128];
+    NormalizeCommand(in.ToChar(), cmdBuf, sizeof(cmdBuf));
 
-    if (strcmp(cmd, "cheat control") == 0) {
-        PressMarvinKey(KEY_O);
-        msg = "cheat control: O";
+    if (strcmp(cmdBuf, "cheat control") == 0) {
+        g_controlPending = true;
+        g_controlWait = 0;
+        msg = "cheat control: possessing after the console closes";
+        MiniLog("cheat control");
         return 1;
     }
 
-    if (strcmp(cmd, "cheat window") == 0) {
+    if (strcmp(cmdBuf, "cheat window") == 0) {
         PressMarvinKey(KEY_F3);
         msg = "cheat window: F3";
+        MiniLog("cheat window");
         return 1;
     }
 
-    if (strcmp(cmd, "cheat resurrect") == 0) {
+    if (strcmp(cmdBuf, "cheat resurrect") == 0) {
         msg = ResurrectFocus() ? "cheat resurrect: done" : "cheat resurrect: no target";
+        MiniLog("cheat resurrect");
         return 1;
     }
 
-    if (strcmp(cmd, "cheat marvin") == 0) {
-        if (g_marvinKeysOn) {
-            DisableMarvinKeys();
-            msg = "cheat marvin: OFF";
-        } else {
-            g_marvinKeysOn = true;
-            msg = "cheat marvin: ON";
-        }
+    if (strcmp(cmdBuf, "cheat marvin") == 0) {
+        g_marvinKeysOn = !g_marvinKeysOn;
+        msg = g_marvinKeysOn ? "cheat marvin: ON" : "cheat marvin: OFF";
+        MiniLog("cheat marvin");
         return 1;
     }
 
     return 0;
 }
 
+// Регистрация обработчика в консоли — только если ConsoleAdds включён.
+// Если опция выключена, плагин консоль не трогает вообще.
 static void EnsureConsoleHook() {
-    if (!zcon) return;
+    if (!g_consoleAdds || !zcon) return;
 
     for (int i = 0; i < zcon->evalcount; i++)
         if (zcon->evalfunc[i] == MiniConsoleEval) return;
 
-    if (zcon->evalcount >= zCON_MAX_EVAL) return;
+    if (zcon->evalcount >= zCON_MAX_EVAL) {
+        MiniLog("console hook skipped: eval list is full");
+        return;
+    }
 
     zcon->AddEvalFunc(MiniConsoleEval);
+    cmd << "[zMiniPlugs] console hook added, evalcount = " << zcon->evalcount << endl;
 
-    if (g_consoleAdds) {
-        zcon->Register("cheat control",   "possess the focused NPC (key O)");
-        zcon->Register("cheat window",    "toggle window mode (key F3)");
-        zcon->Register("cheat resurrect", "raise the dead NPC in focus (or the dead hero)");
-        zcon->Register("cheat marvin",    "toggle marvin hotkeys without marvin mode");
-    }
+    zcon->Register("cheat control",   "possess the focused NPC (key O)");
+    zcon->Register("cheat window",    "toggle window mode (key F3)");
+    zcon->Register("cheat resurrect", "raise the dead NPC in focus (or the dead hero)");
+    zcon->Register("cheat marvin",    "toggle marvin hotkeys without marvin mode");
 }
 
 // ================= Опции =================
@@ -276,14 +277,24 @@ int Change_ImmortalOff(zCOptionEntry& entry) {
     g_immortalOff = entry.varValueTemp.ToInt32() != 0;
     if (!g_immortalOff)
         RestoreImmortalFlag();
-    return 0;
+    return True;
 }
 
 int Change_ConsoleAdds(zCOptionEntry& entry) {
     g_consoleAdds = entry.varValueTemp.ToInt32() != 0;
-    if (!g_consoleAdds)
-        DisableMarvinKeys();
-    return 0;
+    if (!g_consoleAdds) {
+        g_marvinKeysOn = false;
+        g_controlPending = false;
+    }
+    return True;
+}
+
+// Если ключа нет в ini, меню показывало «выкл», пока плагин считал опцию включённой.
+// Записываем значение по умолчанию, чтобы меню и плагин совпадали.
+static bool ReadOptionWithDefault(const char* name, int defaultValue) {
+    if (!zoptions->EntryExists("zMiniPlugs", name))
+        zoptions->WriteInt("zMiniPlugs", name, defaultValue, 0);
+    return zoptions->ReadInt("zMiniPlugs", name, defaultValue) != 0;
 }
 
 void Game_Entry() {}
@@ -294,24 +305,27 @@ void Game_Init() {
     zoptions->InsertChangeHandler("zMiniPlugs", "ImmortalOff", Change_ImmortalOff);
     zoptions->InsertChangeHandler("zMiniPlugs", "ConsoleAdds", Change_ConsoleAdds);
 
-    g_immortalOff = zoptions->ReadInt("zMiniPlugs", "ImmortalOff", 1) != 0;
-    g_consoleAdds = zoptions->ReadInt("zMiniPlugs", "ConsoleAdds", 1) != 0;
+    g_immortalOff = ReadOptionWithDefault("ImmortalOff", 1);
+    g_consoleAdds = ReadOptionWithDefault("ConsoleAdds", 1);
+
+    cmd << "[zMiniPlugs] ImmortalOff = " << (g_immortalOff ? "on" : "off")
+        << ", ConsoleAdds = " << (g_consoleAdds ? "on" : "off") << endl;
 }
 void Game_Exit() {}
 
-void Game_PreLoop() {
-    EnforceFreeCam();
-}
+void Game_PreLoop() {}
 
 void Game_Loop() {
     EnsureConsoleHook();
-    EnforceFreeCam();
 
     if (g_immortalOff)
         StripImmortalFlag();
 
-    if (g_consoleAdds && g_marvinKeysOn)
-        ProcessMarvinKeys();
+    if (g_consoleAdds) {
+        ProcessPendingControl();
+        if (g_marvinKeysOn)
+            ProcessMarvinKeys();
+    }
 }
 
 void Game_PostLoop() {}
@@ -332,7 +346,7 @@ void Game_SaveEnd() {
 void LoadBegin() {
     // Мир будет заменён: старые указатели больше недействительны.
     g_strippedNpcs.DeleteList();
-    g_freeCam = false;
+    g_controlPending = false;
 }
 void LoadEnd() {
     EnsureConsoleHook();
