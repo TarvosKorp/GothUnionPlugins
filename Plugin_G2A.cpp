@@ -98,8 +98,9 @@ static void PressJ() {
 }
 
 // ---- cheat resurrect ----
-// Выводит цель из ZS_DEAD / ZS_DEAD_LOOP, возвращает управление / распорядок дня
-// и проигрывает подъём с земли из лежачего положения.
+// Выравнивает персонажа вертикально (сбрасывает наклон по склону после смерти),
+// выводит из ZS_DEAD / ZS_DEAD_LOOP, запускает плавный подъём через s_fallen / s_fallenb
+// и возвращает управление игроку или распорядок дня NPC.
 static bool ResurrectFocus() {
     if (!player) return false;
 
@@ -121,24 +122,32 @@ static bool ResurrectFocus() {
     if (ac)
         deadB = ac->IsStateAniActive(ac->s_dead2) != 0;
 
-    target->attribute[0] = 1;           // NPC_ATR_HITPOINTS
-    target->ClearEM();                  // очищаем очередь событий смерти
-    target->SetBodyState(MINI_BS_LIE);  // сбрасываем BS_DEAD -> BS_LIE
-
-    // Останавливаем цикл ZS_DEAD / ZS_DEAD_LOOP и запускаем штатное состояние живого персонажа
-    target->state.ClearAIState();
-    if (target == player) {
-        if (ac) {
-            ac->SetPhysicsEnabled(1);
-            ac->SearchStandAni(0);
-        }
-        target->SetMovLock(0);
-    } else {
-        target->state.StartRtnState(1);
+    // 1. Восстанавливаем выравнивание тела по вертикали (сбрасываем наклон по нормали склона)
+    target->ResetXZRotationsWorld();
+    target->SetPhysicsEnabled(1);
+    if (ac) {
+        ac->SetPhysicsEnabled(1);
+        ac->SetConfigDoWallSliding(1);
     }
 
+    // 2. Восстанавливаем здоровье, сбрасываем BS_DEAD и цикл ZS_DEAD_LOOP
+    target->attribute[0] = 1;           // NPC_ATR_HITPOINTS
+    target->ClearEM();
+    target->state.ClearAIState();
+    target->SetBodyState(MINI_BS_LIE);
+
+    // 3. Запускаем лежачую фазу (s_fallen / s_fallenb), из которой персонаж плавно встаёт
     if (ac && model)
         model->StartAni(deadB ? ac->s_fallenb : ac->s_fallen, 0);
+
+    // 4. Возвращаем управление (ГГ) или ставим в очередь переход к распорядку дня (NPC)
+    if (target == player) {
+        target->SetMovLock(0);
+    } else {
+        oCMsgState* msgState = new oCMsgState(oCMsgState::EV_STARTSTATE, 0);
+        msgState->func = 0; // 0 = стандартный распорядок дня (Daily Routine)
+        target->GetEM()->OnMessage(msgState, target);
+    }
 
     // После смерти остаётся «испуганное» лицо — возвращаем нейтральное
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
@@ -163,13 +172,25 @@ static void ProcessPendingControl() {
 }
 
 // ================= Опрос клавиш (cheat marvin) =================
+// Выполнение консольной команды через прямой вызов консоли с активным game_testmode
 static void RunConsole(const char* cmdText) {
-    if (!zcon) return;
-    // Для отладочных команд консоли (edit, kill, toggle desktop) движок требует game_testmode = 1
-    int oldMode = ogame ? ogame->game_testmode : 0;
-    if (ogame) ogame->game_testmode = 1;
-    zcon->Eval(cmdText);
-    if (ogame) ogame->game_testmode = oldMode;
+    if (!zcon || !ogame) return;
+
+    int oldMode = ogame->game_testmode;
+    ogame->game_testmode = 1;
+
+    // Если консоль закрыта, временно открываем её для корректного создания окон edit / desktop
+    bool wasVisible = zcon->IsVisible() != 0;
+    if (!wasVisible)
+        zcon->Show();
+
+    zcon->Evaluate(zSTRING(cmdText));
+
+    // Для kill консоль можно закрыть сразу, а для edit / toggle desktop движок сам управляет окном
+    if (!wasVisible && strcmp(cmdText, "kill") == 0)
+        zcon->Hide();
+
+    ogame->game_testmode = oldMode;
 }
 
 // Клавиша с автоповтором при удержании (K, F8). Возвращает true, если клавиша активна.
@@ -292,8 +313,8 @@ static bool RunMiniCommand(const char* cmdBuf) {
     return false;
 }
 
-// Хук на zCConsole::Evaluate: перехватываем свои команды ДО того, как движок
-// пойдёт в свои парсеры и выведет "Unknown command", а остальные отдаём оригиналу.
+// Хук на zCConsole::Evaluate: перехватываем свои команды без принудительного закрытия консоли,
+// оставляя штатное поведение консоли (очистку строки и вывод подтверждения).
 int __fastcall Hook_zCConsole_Evaluate(zCConsole* _this, void* _edx, const zSTRING& in);
 CInvoke<int(__fastcall*)(zCConsole*, void*, const zSTRING&)> Ivk_zCConsole_Evaluate(
     ZenDef(0x006D9240, 0x007119D0, 0x007200B0, 0x00784860),
@@ -306,10 +327,8 @@ int __fastcall Hook_zCConsole_Evaluate(zCConsole* _this, void* _edx, const zSTRI
         char cmdBuf[128];
         NormalizeCommand(in.ToChar(), cmdBuf, sizeof(cmdBuf));
         if (RunMiniCommand(cmdBuf)) {
-            if (_this) {
+            if (_this)
                 _this->instr.Clear();
-                _this->Hide();
-            }
             return 1;
         }
     }
