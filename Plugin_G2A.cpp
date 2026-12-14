@@ -1,26 +1,52 @@
-// zSamplePlugin — minimal Union SDK plugin template.
-// Add plugin-specific headers, state, hooks and logic as needed.
+// zMiniPlugs — набор мини-плагинов на Union SDK (Gothic II: Night of the Raven).
+// Сейчас внутри: снятие флага NPC_FLAG_IMMORTAL со всех NPC.
+// Остальные биты oCNpc::variousFlags (FRIEND, GHOST, PROTECTED...) не трогаем.
 
 namespace GOTHIC_ENGINE {
 
-static bool g_samplePluginEnabled = true;
+static bool g_miniPluginsEnabled = true;
+
+// Бит NPC_FLAG_IMMORTAL (в Constants.d: 1 << 1, т.е. flags = 2)
+static const int MINI_NPC_FLAG_IMMORTAL = 1 << 1;
+
+// Проходит по всем NPC текущего мира и сбрасывает бит бессмертия.
+static void StripImmortalFlag() {
+    if (!ogame) return;
+    oCWorld* world = ogame->GetGameWorld();
+    if (!world) return;
+
+    auto node = world->voblist_npcs;
+    while (node) {
+        oCNpc* npc = node->data;
+        if (npc && (npc->variousFlags & MINI_NPC_FLAG_IMMORTAL))
+            npc->variousFlags &= ~MINI_NPC_FLAG_IMMORTAL;
+        node = node->next;
+    }
+}
 
 void Game_Entry() {}
 
-int Change_SamplePluginEnabled(zCOptionEntry& entry) {
-    g_samplePluginEnabled = entry.varValueTemp.ToInt32() != 0;
+int Change_MiniPluginsEnabled(zCOptionEntry& entry) {
+    g_miniPluginsEnabled = entry.varValueTemp.ToInt32() != 0;
     return 0;
 }
 
 void Game_Init() {
     if (!zoptions) return;
-    zoptions->InsertChangeHandler("zSamplePlugin", "Enabled", Change_SamplePluginEnabled);
-    g_samplePluginEnabled = zoptions->ReadInt("zSamplePlugin", "Enabled", 1) != 0;
+    zoptions->InsertChangeHandler("zMiniPlugs", "Enabled", Change_MiniPluginsEnabled);
+    g_miniPluginsEnabled = zoptions->ReadInt("zMiniPlugs", "Enabled", 1) != 0;
 }
 void Game_Exit() {}
 
 void Game_PreLoop() {}
-void Game_Loop() {}
+
+void Game_Loop() {
+    // Каждый кадр: скрипты и движок могут выставить флаг заново,
+    // а новые NPC появляются при смене локации.
+    if (g_miniPluginsEnabled)
+        StripImmortalFlag();
+}
+
 void Game_PostLoop() {}
 void Game_MenuLoop() {}
 
@@ -30,7 +56,10 @@ void Game_SaveBegin() {}
 void Game_SaveEnd() {}
 
 void LoadBegin() {}
-void LoadEnd() {}
+void LoadEnd() {
+    if (g_miniPluginsEnabled)
+        StripImmortalFlag();
+}
 
 void Game_LoadBegin_NewGame() { LoadBegin(); }
 void Game_LoadEnd_NewGame() { LoadEnd(); }

@@ -28,19 +28,19 @@ jobs:
             "/p:Configuration=G2 MT Release" `
             /p:Platform=Win32 `
             /p:PlatformToolset=v143 `
-            "/p:TargetName=zSamplePluginG2" `
+            "/p:TargetName=zMiniPlugsG2" `
             "/p:SolutionDir=$($PWD.Path)\"
 
-      - name: Include zSamplePlugin Union menu configuration
+      - name: Include zMiniPlugs Union menu configuration
         shell: pwsh
         run: |
-          Copy-Item -Force 'Plugin.d' 'Bin/zSamplePlagin.d'
+          Copy-Item -Force 'Plugin.d' 'Bin/zMiniPlugs.d'
 
       - name: Upload DLL
         uses: actions/upload-artifact@v4
         with:
-          name: zSamplePlugin-G2-dll
+          name: zMiniPlugs-G2-dll
           path: |
             Bin/*.dll
-            Bin/zSamplePlagin.d
+            Bin/zMiniPlugs.d
           if-no-files-found: error
