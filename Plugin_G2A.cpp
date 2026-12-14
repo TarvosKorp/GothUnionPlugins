@@ -98,52 +98,71 @@ static void PressJ() {
 }
 
 // ---- Отложенный возврат NPC к распорядку дня ----
-// После воскрешения даём NPC проиграть подъём с земли (s_fallen / s_fallenb -> T_FALLEN_2_STAND)
-// и только потом запускаем его распорядок (StartRtnState).
+// Сначала NPC сам плавно встаёт (s_fallen / s_fallenb -> T_FALLEN_2_STAND), как при обычном
+// пробуждении. Сброс AI-состояния (ZS_DEAD) и запуск распорядка делаем ТОЛЬКО после
+// подъёма: если сбросить его сразу, движок резко поднимает NPC без анимации.
 struct MiniDelayedRtn {
     oCNpc* npc;
-    int    frames;
+    int    age;
 };
 
-static const int MINI_RTN_DELAY_FRAMES = 45;
-static const int MINI_MAX_DELAYED      = 16;
+static const int MINI_RTN_MIN_FRAMES = 20;   // не раньше чем через столько кадров
+static const int MINI_RTN_TIMEOUT    = 600;  // предел ожидания подъёма
+static const int MINI_MAX_DELAYED    = 16;
 static MiniDelayedRtn g_delayedRtns[MINI_MAX_DELAYED];
 static int g_delayedCount = 0;
 
 static void QueueDelayedRtn(oCNpc* npc) {
     for (int i = 0; i < g_delayedCount; i++) {
         if (g_delayedRtns[i].npc == npc) {
-            g_delayedRtns[i].frames = MINI_RTN_DELAY_FRAMES;
+            g_delayedRtns[i].age = 0;
             return;
         }
     }
     if (g_delayedCount >= MINI_MAX_DELAYED) return;
-    g_delayedRtns[g_delayedCount].npc    = npc;
-    g_delayedRtns[g_delayedCount].frames = MINI_RTN_DELAY_FRAMES;
+    g_delayedRtns[g_delayedCount].npc = npc;
+    g_delayedRtns[g_delayedCount].age = 0;
     g_delayedCount++;
+}
+
+static void RemoveDelayed(int index) {
+    g_delayedRtns[index] = g_delayedRtns[g_delayedCount - 1];
+    g_delayedCount--;
 }
 
 static void ProcessDelayedRtns() {
     for (int i = 0; i < g_delayedCount; ) {
-        if (--g_delayedRtns[i].frames > 0) {
+        oCNpc* npc = g_delayedRtns[i].npc;
+
+        // NPC снова убит (или исчез) — ничего не делаем
+        if (!npc || npc->attribute[0] <= 0) {
+            RemoveDelayed(i);
+            continue;
+        }
+
+        g_delayedRtns[i].age++;
+        int age = g_delayedRtns[i].age;
+
+        // Ждём, пока NPC встанет на ноги
+        oCAniCtrl_Human* ac = npc->anictrl;
+        bool risen = ac && !ac->IsFallen() && ac->IsStanding();
+
+        if (age < MINI_RTN_MIN_FRAMES || (!risen && age < MINI_RTN_TIMEOUT)) {
             i++;
             continue;
         }
 
-        oCNpc* npc = g_delayedRtns[i].npc;
-        g_delayedRtns[i] = g_delayedRtns[g_delayedCount - 1];
-        g_delayedCount--;
-
-        // Если NPC снова убили, распорядок не запускаем
-        if (npc && npc->attribute[0] > 0)
-            npc->state.StartRtnState(1);
+        RemoveDelayed(i);
+        npc->state.ClearAIState();
+        npc->state.StartRtnState(1);
     }
 }
 
 // ---- cheat resurrect ----
-// Выравнивает персонажа вертикально (сбрасывает наклон по склону после смерти),
-// выводит из ZS_DEAD / ZS_DEAD_LOOP, запускает плавный подъём через s_fallen / s_fallenb
-// и возвращает управление игроку или распорядок дня NPC.
+// Для NPC: HP = 1, BS_LIE, анимация Fallen/FallenB — NPC сам плавно встаёт, после чего сбрасывается
+// AI-состояние и запускается распорядок. Для ГГ всё делается сразу.
+// Также возвращается нормальное выравнивание по поверхности: у мёртвого тело наклоняется по склону
+// (режим zMV_DO_SURFACE_ALIGN), и этот режим сам не возвращается.
 static bool ResurrectFocus() {
     if (!player) return false;
 
@@ -165,27 +184,31 @@ static bool ResurrectFocus() {
     if (ac)
         deadB = ac->IsStateAniActive(ac->s_dead2) != 0;
 
-    // 1. Восстанавливаем выравнивание тела по вертикали (сбрасываем наклон по нормали склона)
+    // 1. Выравнивание по поверхности: возвращаем штатный режим для живого персонажа
+    // и сбрасываем текущий наклон
+    if (ac)
+        ac->zMV_DO_SURFACE_ALIGN = ac->defaultSurfaceAlign;
     target->ResetXZRotationsWorld();
     target->SetPhysicsEnabled(1);
     if (ac)
         ac->SetPhysicsEnabled(1);
 
-    // 2. Восстанавливаем здоровье, сбрасываем BS_DEAD и цикл ZS_DEAD_LOOP
+    // 2. Здоровье, события, телосложение BS_LIE
     target->attribute[0] = 1;           // NPC_ATR_HITPOINTS
     target->ClearEM();
-    target->state.ClearAIState();
     target->SetBodyState(MINI_BS_LIE);
 
-    // 3. Запускаем лежачую фазу (s_fallen / s_fallenb), из которой персонаж плавно встаёт
+    // 3. Лежачая фаза (s_fallen / s_fallenb), из которой персонаж плавно встаёт
     if (ac && model)
         model->StartAni(deadB ? ac->s_fallenb : ac->s_fallen, 0);
 
-    // 4. Возвращаем управление (ГГ) или ставим в очередь переход к распорядку дня (NPC)
-    if (target == player)
+    // 4. ГГ — возвращаем управление сразу; NPC — сброс AI после подъёма
+    if (target == player) {
+        target->state.ClearAIState();
         target->SetMovLock(0);
-    else
+    } else {
         QueueDelayedRtn(target);
+    }
 
     // После смерти остаётся «испуганное» лицо — возвращаем нейтральное
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
@@ -217,15 +240,23 @@ static void RunConsole(const char* cmdText) {
     int oldMode = ogame->game_testmode;
     ogame->game_testmode = 1;
 
+    // Запоминаем цель в фокусе: при открытии консоли фокус может сброситься,
+    // а «edit focus» берёт именно его.
+    zCVob* focusVob = player ? player->GetFocusVob() : Null;
+
     // Если консоль закрыта, временно открываем её для корректного создания окон edit / desktop
     bool wasVisible = zcon->IsVisible() != 0;
     if (!wasVisible)
         zcon->Show();
 
+    if (focusVob && player && !player->GetFocusVob())
+        player->SetFocusVob(focusVob);
+
     zcon->Evaluate(zSTRING(cmdText));
 
-    // Для kill консоль можно закрыть сразу, а для edit / toggle desktop движок сам управляет окном
-    if (!wasVisible && strcmp(cmdText, "kill") == 0)
+    // Для kill и toggle desktop консоль закрываем сразу (иначе ГГ остаётся заблокированным),
+    // а для edit движок сам управляет окном
+    if (!wasVisible && (strcmp(cmdText, "kill") == 0 || strcmp(cmdText, "toggle desktop") == 0))
         zcon->Hide();
 
     ogame->game_testmode = oldMode;
