@@ -1,7 +1,7 @@
 // zMiniPlugs — набор мини-плагинов на Union SDK (Gothic 1, Classic).
 // Порт с Plugin_G2A.cpp: те же опции, команды консоли и горячие клавиши.
 // Отличия от G2A: адреса хуков (G1 Classic), блокировка экрана статуса при Alt+B
-// и воскрешение NPC через штатное скриптовое состояние ZS_Unconscious.
+// и отдельная последовательность воскрешения NPC без скриптового ZS_Unconscious.
 //
 // Опции (секция [zMiniPlugs] в Gothic.ini):
 //   ImmortalOff — пока включён, NPC не бессмертны (бит NPC_FLAG_IMMORTAL снимается).
@@ -123,38 +123,30 @@ static void PressJ() {
 }
 
 // ---- Отложенный возврат NPC к распорядку дня ----
-// Режим scripted: NPC поднимает скрипт ZS_Unconscious. Мы ждём, пока закончится анимация подъёма, после чего
-// выходим из состояния досрочно (без «ступора») и откатываем побочные эффекты скрипта: aiscriptvars NPC и опыт ГГ.
-// Режим запасной (в скриптах нет ZS_Unconscious): подъём запускается событием EV_STANDUP, а если оно
-// не помогло — анимация t_fallen_2_stand / t_fallenb_2_stand запускается вручную.
-// В обоих режимах очередь событий (EM), AI-состояние и распорядок трогаются ТОЛЬКО после подъёма.
+// Анимацию подъёма запускаем вручную, не используя ZS_Unconscious:
+// это состояние Gothic 1 может начислять опыт за поражение NPC.
 struct MiniDelayedRtn {
     oCNpc* npc;
     int    age;
-    bool   deadB;         // лежал на спине (s_fallenb) или на животе (s_fallen)
-    bool   scripted;      // подъём делает скрипт ZS_Unconscious
-    bool   sawLying;      // уже видели NPC лежащим или встающим
-    bool   standStarted;  // (запасной режим) событие подъёма уже отправлено
-    int    standFrame;    // на каком кадре отправлено
-    bool   fallbackDone;  // ручной запуск анимации уже был
-    int    aiv[50];       // снимок aiscriptvars NPC до запуска скрипта
-    unsigned long heroExp; // снимок опыта и LP ГГ
-    unsigned long heroLp;
-    int    heroLevel;
+    bool   deadB;
+    bool   sawLying;
+    bool   standStarted;
 };
 
-static const int MINI_STAND_START_FRAME = 2;    // (запасной режим) через сколько кадров запускать подъём
-static const int MINI_STAND_FALLBACK    = 4;    // (запасной режим) через сколько кадров проверить, начался ли подъём
-static const int MINI_RTN_MIN_FRAMES   = 20;   // не раньше чем через столько кадров
-static const int MINI_RTN_TIMEOUT      = 300;  // предел ожидания подъёма (кадры)
-static const int MINI_MAX_DELAYED      = 16;
+static const int MINI_RTN_MIN_FRAMES = 20;
+static const int MINI_RTN_TIMEOUT    = 300;
+static const int MINI_MAX_DELAYED    = 16;
 static MiniDelayedRtn g_delayedRtns[MINI_MAX_DELAYED];
 static int g_delayedCount = 0;
 
-static void QueueDelayedRtn(oCNpc* npc, bool deadB, bool scripted) {
+static void QueueDelayedRtn(oCNpc* npc, bool deadB) {
     int idx = -1;
-    for (int i = 0; i < g_delayedCount; i++)
-        if (g_delayedRtns[i].npc == npc) { idx = i; break; }
+    for (int i = 0; i < g_delayedCount; i++) {
+        if (g_delayedRtns[i].npc == npc) {
+            idx = i;
+            break;
+        }
+    }
 
     if (idx < 0) {
         if (g_delayedCount >= MINI_MAX_DELAYED) return;
@@ -165,15 +157,8 @@ static void QueueDelayedRtn(oCNpc* npc, bool deadB, bool scripted) {
     r.npc = npc;
     r.age = 0;
     r.deadB = deadB;
-    r.scripted = scripted;
     r.sawLying = false;
     r.standStarted = false;
-    r.standFrame = 0;
-    r.fallbackDone = false;
-    memcpy(r.aiv, npc->aiscriptvars, sizeof(r.aiv));
-    r.heroExp = player ? player->experience_points : 0;
-    r.heroLp = player ? player->learn_points : 0;
-    r.heroLevel = player ? player->level : 0;
 }
 
 static void RemoveDelayed(int index) {
@@ -185,18 +170,15 @@ static void ProcessDelayedRtns() {
     for (int i = 0; i < g_delayedCount; ) {
         oCNpc* npc = g_delayedRtns[i].npc;
 
-        // NPC снова убит (или исчез) — ничего не делаем
         if (!npc || npc->attribute[0] <= 0) {
             RemoveDelayed(i);
             continue;
         }
 
         int age = ++g_delayedRtns[i].age;
-
         oCAniCtrl_Human* ac = npc->anictrl;
         zCModel* model = npc->GetModel();
 
-        // Анимация подъёма; у некоторых монстров нет отдельной «B»-версии — берём обычную
         int standAni = 0;
         if (ac) {
             standAni = g_delayedRtns[i].deadB ? ac->t_fallenb_2_stand : ac->t_fallen_2_stand;
@@ -204,38 +186,18 @@ static void ProcessDelayedRtns() {
                 standAni = ac->t_fallen_2_stand;
         }
 
-        if (!g_delayedRtns[i].scripted) {
-            // Запасной режим, шаг 1: штатное событие подъёма
-            if (!g_delayedRtns[i].standStarted && age >= MINI_STAND_START_FRAME) {
-                zCEventManager* em = npc->GetEM();
-                if (em) {
-                    oCMsgMovement* msg = new oCMsgMovement(oCMsgMovement::EV_STANDUP, 0);
-                    em->OnMessage(msg, npc);
-                }
-                g_delayedRtns[i].standStarted = true;
-                g_delayedRtns[i].standFrame = age;
-            }
-
-            // Шаг 2: если NPC всё ещё лежит и анимация не идёт — запускаем её вручную
-            if (g_delayedRtns[i].standStarted && !g_delayedRtns[i].fallbackDone &&
-                age >= g_delayedRtns[i].standFrame + MINI_STAND_FALLBACK) {
-                g_delayedRtns[i].fallbackDone = true;
-                if (ac && model && standAni > 0 && ac->IsFallen()) {
-                    zCModelAni* a = model->GetAniFromAniID(standAni);
-                    if (!(a && model->IsAniActive(a)))
-                        model->StartAni(standAni, 0);
-                }
-            }
+        // На втором кадре запускаем подъём вручную: AI не должен подменить анимацию.
+        if (!g_delayedRtns[i].standStarted && age >= 2 && model && standAni > 0) {
+            model->StartAni(standAni, 0);
+            g_delayedRtns[i].standStarted = true;
         }
 
-        // Идёт ли ещё анимация подъёма
         bool animPlaying = false;
         if (model && standAni > 0) {
             zCModelAni* a = model->GetAniFromAniID(standAni);
             animPlaying = a && model->IsAniActive(a);
         }
 
-        // Замечаем, что NPC действительно лежал / вставал, чтобы не выйти раньше времени
         if (animPlaying || (ac && ac->IsFallen()))
             g_delayedRtns[i].sawLying = true;
 
@@ -246,31 +208,17 @@ static void ProcessDelayedRtns() {
             continue;
         }
 
-        MiniDelayedRtn r = g_delayedRtns[i];
         RemoveDelayed(i);
-
         npc->ClearEM();
         npc->state.ClearAIState();
-
-        // Откат побочных эффектов ZS_Unconscious (опыт за «избиение», флаги поражения)
-        if (r.scripted) {
-            memcpy(npc->aiscriptvars, r.aiv, sizeof(r.aiv));
-            if (player && player->level == r.heroLevel) {
-                player->experience_points = r.heroExp;
-                player->learn_points = r.heroLp;
-            }
-        }
-
         npc->state.StartRtnState(1);
     }
 }
 
 // ---- cheat resurrect ----
-// NPC: HP = 1, BS_LIE, анимация Fallen/FallenB, а дальше NPC переводится в штатное
-// скриптовое состояние ZS_Unconscious: оно играет подъём, а мы досрочно из него выходим (см. выше).
-// Чтобы скрипт не считал ГГ обидчиком, перед запуском обнуляем врага и параметры other/victim у состояния.
-// ГГ: всё сразу. Также возвращается штатный режим выравнивания по поверхности
-// (zMV_DO_SURFACE_ALIGN): у мёртвого тело наклоняется по склону, и этот режим сам не возвращается.
+// NPC: поднимаем над полом, восстанавливаем физику и вручную проигрываем анимацию подъёма.
+// ZS_Unconscious не используется, чтобы не запускать скриптовое начисление опыта.
+// ГГ: управление возвращается сразу.
 static bool ResurrectFocus() {
     if (!player) return false;
 
@@ -292,16 +240,23 @@ static bool ResurrectFocus() {
     if (ac)
         deadB = ac->IsStateAniActive(ac->s_dead2) != 0 || ac->IsStateAniActive(ac->s_fallenb) != 0;
 
-    // 1. Выравнивание по поверхности для живого + сброс текущего наклона
+    // 1. Слегка поднимаем тело над поверхностью до сброса наклона и включения физики.
+    // Это не даёт коллизии повторно войти в полигон пола на склоне.
+    zVEC3 pos = target->GetPositionWorld();
+    pos[1] += 25.0f;
+    target->SetCollDet(0);
+    target->SetPositionWorld(pos);
+    target->ResetXZRotationsWorld();
+    target->SetCollDet(1);
+
     if (ac)
         ac->zMV_DO_SURFACE_ALIGN = ac->defaultSurfaceAlign;
-    target->ResetXZRotationsWorld();
     target->SetPhysicsEnabled(1);
     if (ac)
         ac->SetPhysicsEnabled(1);
 
-    // 2. Здоровье, сброс событий и мёртвого AI-состояния, телосложение BS_LIE
-    target->attribute[0] = 1;           // NPC_ATR_HITPOINTS
+    // 2. Здоровье и сброс мёртвого состояния без запуска скриптового unconscious.
+    target->attribute[0] = 1;
     target->ClearEM();
     target->state.ClearAIState();
     target->SetBodyState(MINI_BS_LIE);
@@ -315,22 +270,14 @@ static bool ResurrectFocus() {
             model->StartAni(fallenAni, 0);
     }
 
-    // 4. ГГ — возвращаем управление сразу; NPC — штатное состояние «без сознания»
+    // 4. ГГ — сразу; NPC — ждём завершения анимации подъёма.
     if (target == player) {
         target->SetMovLock(0);
     } else {
-        int zsUnconscious = parser ? parser->GetIndex("ZS_UNCONSCIOUS") : 0;
-        if (zsUnconscious > 0) {
-            // Снимок побочных эффектов — до запуска скрипта
-            QueueDelayedRtn(target, deadB, true);
-            // Никто не «избил» NPC: обидчика нет, other/victim состояния — сам NPC
-            target->enemy = Null;
-            target->state.parOther = target;
-            target->state.parVictim = target;
-            target->state.StartAIState(zsUnconscious, 0, 0, 1.0f, 0);
-        } else {
-            QueueDelayedRtn(target, deadB, false);
-        }
+        zCEventManager* em = target->GetEM();
+        if (em)
+            em->OnMessage(new oCMsgMovement(oCMsgMovement::EV_STANDUP, 0), target);
+        QueueDelayedRtn(target, deadB);
     }
 
     // Возвращаем нейтральное лицо
