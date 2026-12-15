@@ -27,7 +27,7 @@ static const int MINI_NPC_FLAG_IMMORTAL = 1 << 1;
 static const int MINI_BS_LIE = 12;
 
 // Период автоповтора для K и F8 (мс)
-static const unsigned long MINI_REPEAT_MS = 200;
+static const unsigned long MINI_REPEAT_MS = 50;
 
 // NPC, у которых мы сняли бессмертие (чтобы можно было вернуть)
 static zCArray<oCNpc*> g_strippedNpcs;
@@ -240,17 +240,10 @@ static void RunConsole(const char* cmdText) {
     int oldMode = ogame->game_testmode;
     ogame->game_testmode = 1;
 
-    // Запоминаем цель в фокусе: при открытии консоли фокус может сброситься,
-    // а «edit focus» берёт именно его.
-    zCVob* focusVob = player ? player->GetFocusVob() : Null;
-
     // Если консоль закрыта, временно открываем её для корректного создания окон edit / desktop
     bool wasVisible = zcon->IsVisible() != 0;
     if (!wasVisible)
         zcon->Show();
-
-    if (focusVob && player && !player->GetFocusVob())
-        player->SetFocusVob(focusVob);
 
     zcon->Evaluate(zSTRING(cmdText));
 
@@ -260,6 +253,50 @@ static void RunConsole(const char* cmdText) {
         zcon->Hide();
 
     ogame->game_testmode = oldMode;
+}
+
+// ---- Alt+F: edit focus (отложенный запуск) ----
+// Вручную команда работает потому, что консоль уже открыта несколько кадров. Повторяем это:
+// открываем консоль, ждём 3 кадра, возвращаем фокус (если потерян) и только тогда выполняем команду.
+static bool   g_editFocusPending = false;
+static int    g_editFocusWait    = 0;
+static zCVob* g_editFocusVob     = Null;
+
+static void StartEditFocus() {
+    if (!player || !zcon) return;
+
+    zCVob* vob = player->GetFocusVob();
+    if (!vob) {
+        MiniPrint("edit focus: no focus");
+        MiniLog("edit focus: no focus vob");
+        return;
+    }
+
+    g_editFocusVob = vob;
+    g_editFocusWait = 0;
+    g_editFocusPending = true;
+
+    if (!zcon->IsVisible())
+        zcon->Show();
+}
+
+static void ProcessPendingEditFocus() {
+    if (!g_editFocusPending) return;
+    if (++g_editFocusWait < 3) return;
+
+    g_editFocusPending = false;
+    if (!player || !zcon || !ogame) return;
+
+    if (!player->GetFocusVob() && g_editFocusVob)
+        player->SetFocusVob(g_editFocusVob);
+
+    int oldMode = ogame->game_testmode;
+    ogame->game_testmode = 1;
+    int result = zcon->Evaluate(zSTRING("edit focus"));
+    ogame->game_testmode = oldMode;
+
+    cmd << "[zMiniPlugs] edit focus -> " << result << endl;
+    g_editFocusVob = Null;
 }
 
 // Клавиша с автоповтором при удержании (K, F8). Возвращает true, если клавиша активна.
@@ -292,7 +329,7 @@ static void ProcessMarvinKeys() {
     if (alt) {
         // С Alt работают только комбинации; обычные клавиши ниже не обрабатываются.
         if (zKeyToggled(KEY_B)) { RunConsole("edit abilities"); return; }
-        if (zKeyToggled(KEY_F)) { RunConsole("edit focus");     return; }
+        if (zKeyToggled(KEY_F)) { StartEditFocus();             return; }
         if (zKeyToggled(KEY_R)) { ResurrectFocus();             return; }
         if (zKeyToggled(KEY_K)) { RunConsole("kill");           return; }
         if (zKeyToggled(KEY_T)) { RunConsole("toggle desktop"); return; }
@@ -443,6 +480,7 @@ static void PollOptions() {
         if (!g_consoleAdds) {
             g_marvinKeysOn = false;
             g_controlPending = false;
+            g_editFocusPending = false;
         }
     }
 }
@@ -472,6 +510,7 @@ void Game_Loop() {
 
     if (g_consoleAdds) {
         ProcessPendingControl();
+        ProcessPendingEditFocus();
         if (g_marvinKeysOn)
             ProcessMarvinKeys();
     }
@@ -495,6 +534,8 @@ void Game_SaveEnd() {
 void LoadBegin() {
     g_strippedNpcs.DeleteList();
     g_controlPending = false;
+    g_editFocusPending = false;
+    g_editFocusVob = Null;
     g_delayedCount = 0;
 }
 void LoadEnd() {
