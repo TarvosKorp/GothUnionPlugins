@@ -1,43 +1,38 @@
-Отлично, по текущему коду и твоему описанию точно видны причины всех трёх моментов:
-1. Почему Set Fbbox стала «летать» (перестала зеркалиться по X):
-	• В Hook_View_Print GPT добавил проверку int projectDelta = projectedX - x; item.mirrorX = ... && projectDelta >= -2 && projectDelta <= 2;.
-	• Но для fbbox движок вычитает половину ширины текста (x = projectedX - width / 2) перед вызовом Print! Поэтому projectDelta равен width / 2 (десятки/сотни пикселей), а не ±2!
-2. Почему пустоты (Z-буфер) на сетке вейпоинтов Alt+U в ванилле не отразились:
-	• Линии сетки вейпоинтов (DrawLineZ) рисуются с проверкой глубины по Z-буферу! Сам цветовой кадр мы перевернули (MirrorFrame), а Z-буфер остался от неотзеркаленного мира! Поэтому красные линии в ванилле обрезаются «невидимыми» стенами из неотзеркаленного Z-буфера (в GD3D11 этого нет, потому что там вейпоинты рисуются без Z-теста).
-3. Почему облачко T (REF:7 / SL:0...) по-прежнему летает:
-	• В IsRoutineNpcScreenLabel проверяется if (y < 0 || y >= 4096) return false; и self == screen. Но в Gothic II облачко T (oCNpc::ShowState) либо рисуется через дочерний zCView (self != screen), либо его y уходит ниже 4096 (когда NPC близко/внизу экрана), либо оно вообще рендерится внутри zCWorld::Render (g_mainWorldPass)!
-Вот финальная точечная инструкция для GPT, которая закроет все три пункта:
+Мой ответ:
 
-ТЗ на финальную доработку zMirrorWorld.cpp (V1.7.6+)
+Эх, плагин всё тяжелее и тяжелее, я результатов мало... GPT предложил не отключать проверку глубины, а зеркалить её, но итогом тестов стало то, что даже когда Alt+U отключено - FPS просажен раза в 2, а вероятно даже больше, чего не было в прошлой версии. облачко и fbbox надпись всё так же не отражены по координате. Глубина сетки реально работает и правильно показывается, но то, что FPS так жутко упал - явно нездоровая хрень. Ну и напоминаю, что в плагине более раннего коммита fbbox трекался полность корректно
+
+Гемини:
+
+Понял тебя. Видно, что GPT пошёл не в ту сторону с CPU-блокировкой Z-буфера на каждом кадре (что убило FPS в 2 раза даже без Alt+U) и переусложнил фильтры текста, из-за чего сломался и fbbox, и не поймалось облачко T.
+Вот строгая, минималистичная инструкция для GPT, которая:
+1. Мгновенно вернёт FPS на 100% (зеркалим Z-буфер только в кадрах, где реально рисуется сетка вейпоинтов Alt+U, а не каждый кадр!).
+2. Вернёт рабочий fbbox из раннего коммита (без лишних проверок g_lastProjectX, которые его сломали).
+3. Точечно поймает облачко T (REF:7 / SL:0...) без гаданий по маркерам.
+
+ТЗ на исправление zMirrorWorld.cpp (возврат FPS + фиксация fbbox и облачка T)
 
 
-1. Вернуть отзеркаливание координаты для set fbbox
+1. Убрать просадку FPS (зеркалить Z-буфер ТОЛЬКО когда включён Alt+U)
 
-• Причина: В Hook_View_Print условие projectDelta >= -2 && projectDelta <= 2 отсекает fbbox, так как движок центрирует подпись относительно спроецированной точки (x = projectedX - item.width / 2).
+• Причина просадки: в MirrorFrame() функция MirrorAttachedZBuffer(rt) вызывается на каждом кадре (Lock() видеопамяти на CPU + попиксельный разворот). Это роняет FPS в 2+ раза, даже когда сетка вейпоинтов выключена.
 • Решение:
-	• Заменить проверку в Hook_View_Print на учёт центрирования (либо проверять оба варианта: abs(projectedX - x) <= 4 или abs((projectedX - item.width / 2) - x) <= 4, либо просто проверять g_lastProjectFrame == g_frame && !g_inDebugHudPass && self == screen, так как G-дебаг теперь уже корректно отсекается через g_inDebugHudPass).
+	1. Убрать вызов MirrorAttachedZBuffer(rt) из MirrorFrame().
+	2. Вызывать MirrorAttachedZBuffer только один раз за кадр непосредственно перед отрисовкой линий вейпоинтов — внутри Hook_WayNet_Draw (или в начале Hook_LineCache_Flush, когда g_wayNetLineFlushPending == true), если в этом кадре Z-буфер ещё не был отзеркален (g_zbufMirroredFrame != g_frame).
+	3. Сразу оптимизировать цикл в MirrorAttachedZBuffer (использовать UINT32* / UINT16* вместо побайтового memcpy, как в FlipRow32). В обычной игре MirrorAttachedZBuffer не будет вызываться вообще (0% потерь FPS), а при Alt+U отработает за доли миллисекунды и сохранит правильные перекрытия сетки стенами и вобами!
 
-2. Убрать невидимую обрезку сетки вейпоинтов (Alt+U) старым Z-буфером в ванильном D3D7
+2. Вернуть рабочий set fbbox (откат сломанной проверки g_lastProjectX)
 
-• Причина: В ванильном рендере zCRnd_D3D::DrawLineZ рисует линии вейпоинтов с включённым Z-тестом (D3DRENDERSTATE_ZENABLE), но Z-буфер не переворачивается при MirrorFrame, из-за чего линии перекрываются геометрией из неотзеркаленного кадра.
+• Причина: в коммите , где item.mirrorX не ограничивался проверкой g_lastProjectX, надпись set fbbox отображалась идеально. Добавленная позже проверка projectedDelta её сломала.
 • Решение:
-	• В Hook_RndD3D_DrawLineZ (когда MirrorOn() && FlipModeActive() && (g_inWayNetDraw || (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame))):
-	• Перед вызовом Ivk_RndD3D_DrawLineZ временно отключать тест глубины на устройстве D3D7 (IDirect3DDevice7* dev = zCRnd_D3D::xd3d_pd3dDevice7;), сохранив старое состояние:cpp
-DWORD oldZEnable = TRUE;
-if (dev) {
-    dev->GetRenderState(D3DRENDERSTATE_ZENABLE, &oldZEnable);
-    dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
-}
-Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
-if (dev) dev->SetRenderState(D3DRENDERSTATE_ZENABLE, oldZEnable);
-Используйте код с осторожностью.
-	• Тогда сетка вейпоинтов в ванилле будет рисоваться поверх сцены без фантомных разрывов (как в GD3D11).
+	• Удалить Hook_Camera_Project, g_lastProjectX, g_lastProjectFrame и условие projectedText в Hook_View_Print.
+	• В Hook_View_Print (при g_mainWorldPass && g_worldDepth > 0) ставить item.mirrorX = !g_inDebugHudPass;.
+	• А для дебага клавиши G (который печатается в zCView дочерних окон, а не в корневой screen, или имеет self != screen) просто проверять: item.mirrorX = !g_inDebugHudPass && (self == screen); (либо отсекать строки G-дебага по self != screen). Это вернёт fbbox в точное рабочее состояние из раннего коммита и оставит G-дебаг на родных местах.
 
-3. Починить облачко T над NPC (REF:7 / SL:0...)
+3. Починить облачко T (REF:7 / SL:0...) через отладку точки вызова
 
-• Причина: Облачко T может печататься не в корневой screen (а в дочерний zCView), либо иметь y >= 4096, либо вызываться во время zCWorld::Render.
-• Решение:
-	1. Убрать жёсткие ограничения self == screen и y < 4096 из IsRoutineNpcScreenLabel: когда ogame && ogame->showRoutineNpc != NULL и !zCView::modal, проверять все нецентрированные строки (IsNonCenteredScreenLabel, обобщённый на любой zCView* по self->vsizex), кроме строк из g_inDebugHudPass.
-	2. Кроме того, в Hook_View_Print (если облачко T всё же вызывается внутри g_mainWorldPass && g_worldDepth > 0) разрешать item.mirrorX = true, если ogame && ogame->showRoutineNpc != NULL && !g_inDebugHudPass (проверяя, что строка не является G-дебагом).
-	3. Для 100% точности распознавания строк облачка T (чтобы не задеть случайные элементы HUD при включённом T): проверять характерные маркеры строк состояния NPC ("REF:", "SL:", "AI:", "WP:", "FP:", "PHASE:" или имя рутины ZS_) — если строка содержит их, всегда зеркалить её X через GoMirrorXVirtual(self, x, w)!
-Нужна ли помощь в проверке сигнатур D3DRENDERSTATE_ZENABLE или других констант D3D7 в твоём окружении сборки?
+• Причина: фильтры IsRoutineNpcScreenLabel не срабатывают, потому что мы не знаем, в какой именно zCView (self) и через какой метод (Print или CreateText3) движок выводит облачко T.
+• Решение (в 2 шага):
+	1. В Hook_View_Print и Hook_View_CreateText3, когда нажата или активна отладка T (ogame && ogame->showRoutineNpc != NULL), временно вывести в консоль/экран или проверить все вызовы Print / CreateText3, происходящие в UI-фазе (g_uiPhase == true && !zCView::modal), где self != screen или self == screen, исключая только центрированные строки (abs(x - (vsizex - w)/2) <= 2) и известные полоски HUD (если у self размер vsizex < 4096 или это oCViewStatusBar).
+	2. Чтобы не гадать: в MaybeMirrorLabel при ogame && ogame->showRoutineNpc != NULL зеркалить X-координату (GoMirrorXVirtual(self, x, w)) для любого нецентрированного текста в screen (self == screen), убрав фильтр ContainsRoutineNpcMarker(s) (так как в Gothic II строки облачка T могут быть на русском или без двоеточий, например "S_WALK", "ZS_STAND", и не содержать английских маркеров "REF:" из списка!).
+Если после этого в режиме T останется сдвинутым какой-то лишний элемент HUD (например, часы или FPS), напиши какой именно — отсечём его по координате Y или ширине vsizex за одну строчку.
