@@ -197,7 +197,7 @@ static bool ResurrectFocus() {
     // Какая анимация смерти активна (читаем ДО изменения состояния)
     bool deadB = false;
     if (ac)
-        deadB = ac->IsStateAniActive(ac->s_dead2) != 0;
+        deadB = ac->IsStateAniActive(ac->s_dead2) != 0 || ac->IsStateAniActive(ac->s_fallenb) != 0;
 
     // Возвращаем штатное выравнивание по поверхности и физику.
     // Смещение позиции и переключение collision detection здесь не нужны.
