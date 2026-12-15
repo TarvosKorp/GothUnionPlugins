@@ -43,13 +43,15 @@ bool g_mainWorldPass = false;
 bool g_inDebugHudPass = false;       // G: HUD-debug keeps native screen positions
 bool g_mirrorScreenPrintX = false;   // T / waypoint labels use mirrored screen X
 bool g_inWayNetDraw = false;         // Scope waypoint line mirroring
+float g_lastProjectX = 0.0f;
+int g_lastProjectFrame = -1;
 
 // Print-тексты, созданные во время рендера основного мира, выводятся после FLIP:
 // координаты отражаются, но сами глифы остаются читаемыми.
 struct DeferredWorldPrint {
     zCView* view;
     int x, y, width;
-    bool mirrorX;
+    bool mirrorX; // true only when this Print immediately follows a 3D camera projection
     zSTRING text;
 };
 std::vector<DeferredWorldPrint> g_deferredWorldPrints;
@@ -1324,9 +1326,18 @@ inline bool ShouldMirrorLabel() {
     return MirrorOn() && g_uiPhase && g_worldDepth == 0;
 }
 
-void MaybeMirrorLabel(zCView* self, int& x, const zSTRING& s) {
+bool IsRoutineNpcScreenLabel(zCView* self, int x, int y, const zSTRING& s) {
+    if (!ShouldMirrorLabel() || !self || self != screen || zCView::modal || !ogame || !ogame->showRoutineNpc) return false;
+    if (y < 0 || y >= 4096) return false; // routine/debug overlay occupies the upper screen region
+    int w = self->FontSize(const_cast<zSTRING&>(s));
+    int centeredX = (8192 - w) / 2;
+    if (abs(x - centeredX) <= 2) return false; // preserve PrintTimedCXY and other centered notices
+    return true;
+}
+
+void MaybeMirrorLabel(zCView* self, int& x, int y, const zSTRING& s) {
     if (!ShouldMirrorLabel() || !self || g_inDebugHudPass) return;
-    if (!g_inDebugHudPass && g_mirrorScreenPrintX && self == screen) {
+    if (IsRoutineNpcScreenLabel(self, x, y, s) || (g_mirrorScreenPrintX && self == screen && !zCView::modal)) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
         x = GoMirrorXVirtual(self, x, w);
         return;
@@ -1365,12 +1376,13 @@ void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING c
         item.x = x;
         item.y = y;
         item.width = self->FontSize(const_cast<zSTRING&>(s));
-        item.mirrorX = !g_inDebugHudPass;
+        int projectedX = (screen ? self->anx((int)(g_lastProjectX + 0.5f)) : x);
+        item.mirrorX = !g_inDebugHudPass && g_lastProjectFrame == g_frame && abs(projectedX - x) <= 2;
         item.text = s;
         g_deferredWorldPrints.push_back(item);
         return;
     }
-    MaybeMirrorLabel(self, x, s);
+    MaybeMirrorLabel(self, x, y, s);
     Ivk_View_Print(self, edx, x, y, s);
 }
 
@@ -1387,7 +1399,12 @@ void FlushDeferredWorldPrints() {
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s);
 CInvoke<zCViewText*(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_CreateText3(0x007AA2B0, &Hook_View_CreateText3, IvkEnabled(Engine_G2A));
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s) {
-    if (ShouldMirrorLabel() && !g_inDebugHudPass && g_mirrorScreenPrintX && self == screen) {
+    if (IsRoutineNpcScreenLabel(self, x, y, s)) {
+        int w = self->FontSize(const_cast<zSTRING&>(s));
+        x = GoMirrorXVirtual(self, x, w);
+        return Ivk_View_CreateText3(self, edx, x, y, s);
+    }
+    if (ShouldMirrorLabel() && !g_inDebugHudPass && g_mirrorScreenPrintX && self == screen && !zCView::modal) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
         x = GoMirrorXVirtual(self, x, w);
         return Ivk_View_CreateText3(self, edx, x, y, s);
@@ -1401,9 +1418,22 @@ zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int
         x = GoMirrorXVirtual(self, x, w);
     }
     else {
-        MaybeMirrorLabel(self, x, s);
+        MaybeMirrorLabel(self, x, y, s);
     }
     return Ivk_View_CreateText3(self, edx, x, y, s);
+}
+
+// zCCamera::Project(float&, float&) is the projection path used by the engine's
+// 3D-label helper. Remember its last screen X so deferred fbbox prints can be
+// distinguished from fixed-position HUD debug strings in the same frame.
+void __fastcall Hook_Camera_Project(zCCamera* self, void* edx, zVEC3 const* const v, float& x, float& y);
+CInvoke<void(__fastcall*)(zCCamera*, void*, zVEC3 const* const, float&, float&)> Ivk_Camera_Project(0x00530030, &Hook_Camera_Project, IvkEnabled(Engine_G2A));
+void __fastcall Hook_Camera_Project(zCCamera* self, void* edx, zVEC3 const* const v, float& x, float& y) {
+    Ivk_Camera_Project(self, edx, v, x, y);
+    if (g_mainWorldPass && g_worldDepth > 0) {
+        g_lastProjectX = x;
+        g_lastProjectFrame = g_frame;
+    }
 }
 
 // ───────────────────────── Контекстные хуки debug / waypoint ─────────────────────────
@@ -1446,6 +1476,20 @@ void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
     Ivk_WayNet_Draw(self, edx, cam);
     g_mirrorScreenPrintX = prevLabels;
     g_inWayNetDraw = prev;
+}
+
+// Vanilla D3D7 draws waypoint Line3D segments through DrawLineZ after the
+// scene backbuffer has already been mirrored. Correct the projected pixel X
+// here, while zWayNet::Draw is active; GD3D11 keeps its existing FLIP11 path.
+void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color);
+CInvoke<void(__fastcall*)(zCRnd_D3D*, void*, float, float, float, float, float, float, zCOLOR)> Ivk_RndD3D_DrawLineZ(0x0064DB00, &Hook_RndD3D_DrawLineZ, IvkEnabled(Engine_G2A));
+void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color) {
+    if (MirrorOn() && FlipModeActive() && g_inWayNetDraw && zrenderer && zrenderer->vid_xdim > 0) {
+        float width = (float)zrenderer->vid_xdim;
+        x1 = width - x1;
+        x2 = width - x2;
+    }
+    Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
 }
 
 void __fastcall Hook_LineCache_Line(zCLineCache* self, void* edx, int x1, int y1, int x2, int y2, zCOLOR color);
@@ -1512,6 +1556,7 @@ void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
     if (main) {
         g_mainWorldPass = true;
         g_deferredWorldPrints.clear();
+        g_lastProjectFrame = -1;
         g_frame++;
         g_frameMapOpen = MirrorOn() && MapOnScreenNow();
     }
