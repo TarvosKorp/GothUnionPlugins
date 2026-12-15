@@ -1328,18 +1328,22 @@ inline bool ShouldMirrorLabel() {
     return MirrorOn() && g_uiPhase && g_worldDepth == 0;
 }
 
-bool IsRoutineNpcScreenLabel(zCView* self, int x, int y, const zSTRING& s) {
-    if (!ShouldMirrorLabel() || !self || self != screen || zCView::modal || !ogame || !ogame->showRoutineNpc) return false;
-    if (y < 0 || y >= 4096) return false; // routine/debug overlay occupies the upper screen region
+bool IsNonCenteredScreenLabel(zCView* self, int x, const zSTRING& s) {
+    if (!self || self != screen || zCView::modal) return false;
     int w = self->FontSize(const_cast<zSTRING&>(s));
     int centeredX = (8192 - w) / 2;
-    if (abs(x - centeredX) <= 2) return false; // preserve PrintTimedCXY and other centered notices
+    return abs(x - centeredX) > 2; // preserve PrintTimedCXY and other centered notices
+}
+
+bool IsRoutineNpcScreenLabel(zCView* self, int x, int y, const zSTRING& s) {
+    if (!ShouldMirrorLabel() || !IsNonCenteredScreenLabel(self, x, s) || !ogame || !ogame->showRoutineNpc) return false;
+    if (y < 0 || y >= 4096) return false; // routine/debug overlay occupies the upper screen region
     return true;
 }
 
 void MaybeMirrorLabel(zCView* self, int& x, int y, const zSTRING& s) {
     if (!ShouldMirrorLabel() || !self || g_inDebugHudPass) return;
-    if (IsRoutineNpcScreenLabel(self, x, y, s) || (g_mirrorScreenPrintX && self == screen && !zCView::modal)) {
+    if (IsRoutineNpcScreenLabel(self, x, y, s) || (g_mirrorScreenPrintX && IsNonCenteredScreenLabel(self, x, s))) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
         x = GoMirrorXVirtual(self, x, w);
         return;
@@ -1406,7 +1410,7 @@ zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int
         x = GoMirrorXVirtual(self, x, w);
         return Ivk_View_CreateText3(self, edx, x, y, s);
     }
-    if (ShouldMirrorLabel() && !g_inDebugHudPass && g_mirrorScreenPrintX && self == screen && !zCView::modal) {
+    if (ShouldMirrorLabel() && !g_inDebugHudPass && g_mirrorScreenPrintX && IsNonCenteredScreenLabel(self, x, s)) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
         x = GoMirrorXVirtual(self, x, w);
         return Ivk_View_CreateText3(self, edx, x, y, s);
