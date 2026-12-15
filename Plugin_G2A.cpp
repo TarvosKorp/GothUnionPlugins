@@ -39,6 +39,16 @@ int  g_failStreak = 0;
 int  g_frame = 0;
 bool g_uiPhase = false;
 int  g_worldDepth = 0;
+bool g_mainWorldPass = false;
+
+// Print-тексты, созданные во время рендера основного мира, выводятся после FLIP:
+// координаты отражаются, но сами глифы остаются читаемыми.
+struct DeferredWorldPrint {
+    zCView* view;
+    int x, y, width;
+    zSTRING text;
+};
+std::vector<DeferredWorldPrint> g_deferredWorldPrints;
 
 inline bool MirrorOn() { return g_mode != MODE_OFF; }
 
@@ -1337,14 +1347,46 @@ void MaybeMirrorLabel(zCView* self, int& x, const zSTRING& s) {
 void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING const& s);
 CInvoke<void(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_Print(0x007A9A40, &Hook_View_Print, IvkEnabled(Engine_G2A));
 void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING const& s) {
+    // Текст, напечатанный непосредственно во время zCWorld::Render (fbbox,
+    // мировые debug-подписи и т. п.), иначе переворачивается вместе с пикселями.
+    // Сохраняем исходную координату и выводим его поверх уже отражённой сцены.
+    if (MirrorOn() && g_mainWorldPass && g_worldDepth > 0 && self) {
+        DeferredWorldPrint item;
+        item.view = self;
+        item.x = x;
+        item.y = y;
+        item.width = self->FontSize(const_cast<zSTRING&>(s));
+        item.text = s;
+        g_deferredWorldPrints.push_back(item);
+        return;
+    }
     MaybeMirrorLabel(self, x, s);
     Ivk_View_Print(self, edx, x, y, s);
+}
+
+void FlushDeferredWorldPrints() {
+    for (size_t i = 0; i < g_deferredWorldPrints.size(); ++i) {
+        const DeferredWorldPrint& item = g_deferredWorldPrints[i];
+        int x = MirrorOn() ? GoMirrorXVirtual(item.view, item.x, item.width) : item.x;
+        // Вызываем trampoline напрямую: повторная постановка в очередь не нужна.
+        Ivk_View_Print(item.view, NULL, x, item.y, item.text);
+    }
+    g_deferredWorldPrints.clear();
 }
 
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s);
 CInvoke<zCViewText*(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_CreateText3(0x007AA2B0, &Hook_View_CreateText3, IvkEnabled(Engine_G2A));
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s) {
-    MaybeMirrorLabel(self, x, s);
+    // CreateText3 создаёт объект экранного текста, который выводится позднее
+    // вместе с view. Если он создан из 3D-рендера, переносим его в зеркальную
+    // экранную позицию, не отражая сами символы.
+    if (MirrorOn() && g_mainWorldPass && g_worldDepth > 0 && self) {
+        int w = self->FontSize(const_cast<zSTRING&>(s));
+        x = GoMirrorXVirtual(self, x, w);
+    }
+    else {
+        MaybeMirrorLabel(self, x, s);
+    }
     return Ivk_View_CreateText3(self, edx, x, y, s);
 }
 
@@ -1391,6 +1433,7 @@ CInvoke<void(__fastcall*)(zCWorld*, void*, zCCamera&)> Ivk_World_Render(0x006217
 void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
     bool main = IsMainWorld(self);
     bool prevUi = g_uiPhase;
+    bool prevMainWorldPass = g_mainWorldPass;
     bool useFlip = FlipModeActive();                        // GPU-FLIP (ванилла)
     bool useScFlip = IsScreenFlipActive();                  // FLIP11 (GD3D11)
 
@@ -1399,6 +1442,8 @@ void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
     g_uiPhase = false;
     g_worldDepth++;
     if (main) {
+        g_mainWorldPass = true;
+        g_deferredWorldPrints.clear();
         g_frame++;
         g_frameMapOpen = MirrorOn() && MapOnScreenNow();
     }
@@ -1412,9 +1457,16 @@ void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
     g_worldDepth--;
     if (main) {
         if (useFlip) MirrorFrame(true);
+        // Теперь сцена уже отражена. Рисуем отложенные подписи поверх неё,
+        // зеркаля только X-координату, а не сами символы.
+        FlushDeferredWorldPrints();
+        g_mainWorldPass = prevMainWorldPass;
         g_uiPhase = true;
     }
-    else g_uiPhase = prevUi;
+    else {
+        g_uiPhase = prevUi;
+        g_mainWorldPass = prevMainWorldPass;
+    }
 }
 
 // ───────────────────────── События Union ─────────────────────────
