@@ -8,6 +8,11 @@
 //                 cheat window    — как F3 в marvin-mode (переключение оконного режима)
 //                 cheat resurrect — воскресить мёртвого NPC в фокусе (или мёртвого ГГ)
 //                 cheat marvin    — переключатель части клавиш marvin-mode без самого marvin-mode
+//
+// Горячие клавиши при включённом «cheat marvin»:
+//   Alt+B — edit abilities,  Alt+F — edit focus,  Alt+K — kill,  Alt+T — toggle desktop,
+//   Alt+R — воскресить,  J — распорядок дня,  K / F8 — с автоповтором,
+//   F4, F5, F6, F9, G, O, T — как в marvin-mode.
 
 namespace GOTHIC_ENGINE {
 
@@ -20,10 +25,10 @@ static bool g_marvinKeysOn   = false;
 static bool g_controlPending = false;
 static int  g_controlWait    = 0;
 
-// Бит NPC_FLAG_IMMORTAL (в Constants.d: 1 << 1, т.е. flags = 2)
+// Бит NPC_FLAG_IMMORTAL (1 << 1)
 static const int MINI_NPC_FLAG_IMMORTAL = 1 << 1;
 
-// BS_LIE из oNpc.h (упавший / лежащий)
+// BS_LIE (упавший / лежащий)
 static const int MINI_BS_LIE = 12;
 
 // Период автоповтора для K и F8 (мс)
@@ -86,7 +91,7 @@ static void PressMarvinKey(int key) {
     ogame->game_testmode = oldMode;
 }
 
-// ---- J: распорядок дня. Без фокуса — спрятать информацию. ----
+// J: распорядок дня. Без фокуса — спрятать информацию.
 static void PressJ() {
     if (!ogame) return;
     oCNpc* focus = player ? player->GetFocusNpc() : Null;
@@ -98,9 +103,9 @@ static void PressJ() {
 }
 
 // ---- Отложенный возврат NPC к распорядку дня ----
-// Сначала NPC сам плавно встаёт (s_fallen / s_fallenb -> T_FALLEN_2_STAND), как при обычном
-// пробуждении. Сброс AI-состояния (ZS_DEAD) и запуск распорядка делаем ТОЛЬКО после
-// подъёма: если сбросить его сразу, движок резко поднимает NPC без анимации.
+// Сначала NPC сам плавно встаёт (s_fallen / s_fallenb -> T_FALLEN_2_STAND). Сброс AI-состояния
+// (ZS_DEAD) и запуск распорядка делаем ТОЛЬКО после подъёма: если сбросить его сразу,
+// движок резко поднимает NPC без анимации.
 struct MiniDelayedRtn {
     oCNpc* npc;
     int    age;
@@ -140,8 +145,7 @@ static void ProcessDelayedRtns() {
             continue;
         }
 
-        g_delayedRtns[i].age++;
-        int age = g_delayedRtns[i].age;
+        int age = ++g_delayedRtns[i].age;
 
         // Ждём, пока NPC встанет на ноги
         oCAniCtrl_Human* ac = npc->anictrl;
@@ -159,10 +163,10 @@ static void ProcessDelayedRtns() {
 }
 
 // ---- cheat resurrect ----
-// Для NPC: HP = 1, BS_LIE, анимация Fallen/FallenB — NPC сам плавно встаёт, после чего сбрасывается
-// AI-состояние и запускается распорядок. Для ГГ всё делается сразу.
-// Также возвращается нормальное выравнивание по поверхности: у мёртвого тело наклоняется по склону
-// (режим zMV_DO_SURFACE_ALIGN), и этот режим сам не возвращается.
+// NPC: HP = 1, BS_LIE, анимация Fallen/FallenB — NPC сам плавно встаёт, после чего сбрасывается
+// AI-состояние и запускается распорядок. ГГ: всё сразу.
+// Также возвращается штатный режим выравнивания по поверхности (zMV_DO_SURFACE_ALIGN):
+// у мёртвого тело наклоняется по склону, и этот режим сам не возвращается.
 static bool ResurrectFocus() {
     if (!player) return false;
 
@@ -184,8 +188,7 @@ static bool ResurrectFocus() {
     if (ac)
         deadB = ac->IsStateAniActive(ac->s_dead2) != 0;
 
-    // 1. Выравнивание по поверхности: возвращаем штатный режим для живого персонажа
-    // и сбрасываем текущий наклон
+    // 1. Выравнивание по поверхности для живого + сброс текущего наклона
     if (ac)
         ac->zMV_DO_SURFACE_ALIGN = ac->defaultSurfaceAlign;
     target->ResetXZRotationsWorld();
@@ -198,7 +201,7 @@ static bool ResurrectFocus() {
     target->ClearEM();
     target->SetBodyState(MINI_BS_LIE);
 
-    // 3. Лежачая фаза (s_fallen / s_fallenb), из которой персонаж плавно встаёт
+    // 3. Лежачая фаза, из которой персонаж плавно встаёт
     if (ac && model)
         model->StartAni(deadB ? ac->s_fallenb : ac->s_fallen, 0);
 
@@ -210,13 +213,13 @@ static bool ResurrectFocus() {
         QueueDelayedRtn(target);
     }
 
-    // После смерти остаётся «испуганное» лицо — возвращаем нейтральное
+    // Возвращаем нейтральное лицо
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
 
     return true;
 }
 
-// ---- cheat control: отложенное нажатие O ----
+// ---- cheat control: отложенное нажатие O (после закрытия консоли) ----
 static void ProcessPendingControl() {
     if (!g_controlPending) return;
 
@@ -233,7 +236,7 @@ static void ProcessPendingControl() {
 }
 
 // ================= Опрос клавиш (cheat marvin) =================
-// Выполнение консольной команды через прямой вызов консоли с активным game_testmode
+// Выполнение консольной команды с активным game_testmode
 static void RunConsole(const char* cmdText) {
     if (!zcon || !ogame) return;
 
@@ -245,7 +248,7 @@ static void RunConsole(const char* cmdText) {
     if (!wasVisible)
         zcon->Show();
 
-    int result = zcon->Evaluate(zSTRING(cmdText));
+    zcon->Evaluate(zSTRING(cmdText));
 
     // Для kill и toggle desktop консоль закрываем сразу (иначе ГГ остаётся заблокированным),
     // а для edit движок сам управляет окном
@@ -253,29 +256,25 @@ static void RunConsole(const char* cmdText) {
         zcon->Hide();
 
     ogame->game_testmode = oldMode;
-
-    cmd << "[zMiniPlugs] console '" << cmdText << "' -> " << result << endl;
 }
 
-// Alt+F / Alt+G: edit focus — так же, как Alt+B / Alt+K (прямой вызов с testmode); нужна цель в фокусе
-static void EditFocus(const char* keyName) {
-    cmd << "[zMiniPlugs] " << keyName << " pressed" << endl;
+// Alt+F: edit focus — нужна цель в фокусе
+static void EditFocus() {
     if (!player) return;
 
     if (!player->GetFocusVob()) {
         MiniPrint("edit focus: no focus");
-        MiniLog("edit focus: no focus vob");
         return;
     }
     RunConsole("edit focus");
 }
 
-// Клавиша с автоповтором при удержании (K, F8). Возвращает true, если клавиша активна.
-static bool PressRepeating(int key, unsigned long& lastTick) {
+// Клавиша с автоповтором при удержании (K, F8)
+static void PressRepeating(int key, unsigned long& lastTick) {
     if (zKeyToggled(key)) {
         PressMarvinKey(key);
         lastTick = GetTickCount();
-        return true;
+        return;
     }
     if (zKeyPressed(key)) {
         unsigned long now = GetTickCount();
@@ -283,24 +282,18 @@ static bool PressRepeating(int key, unsigned long& lastTick) {
             PressMarvinKey(key);
             lastTick = now;
         }
-        return true;
     }
-    return false;
 }
 
 static void ProcessMarvinKeys() {
     if (!ogame || !zinput) return;
 
-    // F и G отслеживаем независимо от zKeyToggled (его может «съесть» другой плагин раньше нас):
-    // берём и состояние игры, и сырое состояние клавиши Windows. Фронт считаем каждый кадр.
+    // F отслеживаем независимо от zKeyToggled (его может «съесть» другой плагин раньше нас):
+    // берём и состояние игры, и сырое состояние клавиши Windows; фронт считаем каждый кадр.
     static bool prevF = false;
-    static bool prevG = false;
     bool nowF  = zKeyPressed(KEY_F) || (GetAsyncKeyState('F') & 0x8000) != 0;
-    bool nowG  = zKeyPressed(KEY_G) || (GetAsyncKeyState('G') & 0x8000) != 0;
     bool fEdge = nowF && !prevF;
-    bool gEdge = nowG && !prevG;
     prevF = nowF;
-    prevG = nowG;
 
     // При открытой консоли буквы — это ввод текста.
     if (zcon && zcon->IsVisible()) return;
@@ -311,8 +304,7 @@ static void ProcessMarvinKeys() {
     if (alt) {
         // С Alt работают только комбинации; обычные клавиши ниже не обрабатываются.
         if (zKeyToggled(KEY_B))             { RunConsole("edit abilities"); return; }
-        if (zKeyToggled(KEY_F) || fEdge)    { EditFocus("Alt+F");            return; }
-        if (zKeyToggled(KEY_G) || gEdge)    { EditFocus("Alt+G");            return; }
+        if (zKeyToggled(KEY_F) || fEdge)    { EditFocus();                   return; }
         if (zKeyToggled(KEY_R))             { ResurrectFocus();              return; }
         if (zKeyToggled(KEY_K))             { RunConsole("kill");            return; }
         if (zKeyToggled(KEY_T))             { RunConsole("toggle desktop");  return; }
@@ -402,11 +394,11 @@ static bool RunMiniCommand(const char* cmdBuf) {
     return false;
 }
 
-// Хук на zCConsole::Evaluate: перехватываем свои команды без принудительного закрытия консоли,
-// оставляя штатное поведение консоли (очистку строки и вывод подтверждения).
+// Хук на zCConsole::Evaluate: перехватываем свои команды, оставляя штатное поведение консоли
+// (очистку строки и вывод подтверждения). Адрес — для Gothic II: Night of the Raven.
 int __fastcall Hook_zCConsole_Evaluate(zCConsole* _this, void* _edx, const zSTRING& in);
 CInvoke<int(__fastcall*)(zCConsole*, void*, const zSTRING&)> Ivk_zCConsole_Evaluate(
-    ZenDef(0x006D9240, 0x007119D0, 0x007200B0, 0x00784860),
+    0x00784860,
     Hook_zCConsole_Evaluate,
     IVK_AUTO
 );
@@ -435,7 +427,6 @@ static void EnsureConsoleHints() {
     zcon->Register("cheat window",    "toggle window mode (key F3)");
     zcon->Register("cheat resurrect", "raise the dead NPC in focus (or the dead hero)");
     zcon->Register("cheat marvin",    "toggle marvin hotkeys without marvin mode");
-    MiniLog("console hints registered");
 }
 
 // ================= Опции =================
