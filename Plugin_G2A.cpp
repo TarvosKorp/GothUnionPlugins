@@ -1573,9 +1573,10 @@ void __fastcall Hook_Game_ShowDebugInfos(oCGame* self, void* edx) {
 void __fastcall Hook_Npc_ShowDebugInfo(oCNpc* self, void* edx, zCCamera* cam);
 CInvoke<void(__fastcall*)(oCNpc*, void*, zCCamera*)> Ivk_Npc_ShowDebugInfo(0x00740B00, &Hook_Npc_ShowDebugInfo, IvkEnabled(Engine_G2A));
 void __fastcall Hook_Npc_ShowDebugInfo(oCNpc* self, void* edx, zCCamera* cam) {
+    // This engine method is the T-selected NPC overlay itself. The SDK's
+    // oCGame declaration does not expose the internal debugNpc member.
     const bool prev = g_inNpcDebugInfo;
-    if (MirrorOn() && ogame && self == ogame->debugNpc)
-        g_inNpcDebugInfo = true;
+    if (MirrorOn()) g_inNpcDebugInfo = true;
     Ivk_Npc_ShowDebugInfo(self, edx, cam);
     g_inNpcDebugInfo = prev;
 }
