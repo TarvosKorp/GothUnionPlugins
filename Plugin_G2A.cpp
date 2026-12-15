@@ -1333,7 +1333,8 @@ bool IsNonCenteredScreenLabel(zCView* self, int x, const zSTRING& s) {
     if (!self || self != screen || zCView::modal) return false;
     int w = self->FontSize(const_cast<zSTRING&>(s));
     int centeredX = (8192 - w) / 2;
-    return abs(x - centeredX) > 2; // preserve PrintTimedCXY and other centered notices
+    int dx = x - centeredX;
+    return dx < -2 || dx > 2; // preserve PrintTimedCXY and other centered notices
 }
 
 bool IsRoutineNpcScreenLabel(zCView* self, int x, int y, const zSTRING& s) {
@@ -1384,7 +1385,8 @@ void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING c
         item.y = y;
         item.width = self->FontSize(const_cast<zSTRING&>(s));
         int projectedX = self->anx((int)(g_lastProjectX + 0.5f));
-        item.mirrorX = !g_inDebugHudPass && g_lastProjectFrame == g_frame && abs(projectedX - x) <= 2;
+        int projectDelta = projectedX - x;
+        item.mirrorX = !g_inDebugHudPass && g_lastProjectFrame == g_frame && projectDelta >= -2 && projectDelta <= 2;
         item.text = s;
         g_deferredWorldPrints.push_back(item);
         return;
@@ -1581,6 +1583,8 @@ void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
         g_mainWorldPass = true;
         g_deferredWorldPrints.clear();
         g_lastProjectFrame = -1;
+        g_wayNetLineFlushPending = false;
+        g_wayNetLineFlushFrame = -1;
         g_frame++;
         g_frameMapOpen = MirrorOn() && MapOnScreenNow();
     }
