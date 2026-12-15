@@ -41,7 +41,10 @@ bool g_uiPhase = false;
 int  g_worldDepth = 0;
 bool g_mainWorldPass = false;
 bool g_inDebugHudPass = false;       // G: HUD-debug keeps native screen positions
-bool g_mirrorScreenPrintX = false;   // T / waypoint labels use mirrored screen X
+bool g_inNpcDebugInfo = false;       // T: selected NPC debug overlay
+bool g_mirrorScreenPrintX = false;   // screen-space labels use mirrored screen X
+float g_lastProjectX = 0.0f;
+int g_lastProjectFrame = -1;
 bool g_inWayNetDraw = false;         // Scope waypoint line mirroring
 bool g_wayNetLineFlushPending = false;
 int g_wayNetLineFlushFrame = -1;
@@ -254,8 +257,9 @@ bool MirrorAttachedZBuffer(IDirectDrawSurface7* renderTarget) {
 }
 
 void MirrorWayNetDepthOnce() {
-    if (!MirrorOn() || !FlipModeActive() ||
-        !g_wayNetLineFlushPending || g_wayNetLineFlushFrame != g_frame ||
+    const bool needDepthMirror = g_inWayNetDraw ||
+        (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame);
+    if (!MirrorOn() || !FlipModeActive() || !needDepthMirror ||
         g_zbufMirroredFrame == g_frame) return;
 
     // Mark the attempt first: a failed Lock must not stall every line in the
@@ -1470,16 +1474,47 @@ void MaybeMirrorLabel(zCView* self, int& x, int y, const zSTRING& s) {
 void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING const& s);
 CInvoke<void(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_Print(0x007A9A40, &Hook_View_Print, IvkEnabled(Engine_G2A));
 void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING const& s) {
-    // Текст, напечатанный непосредственно во время zCWorld::Render (fbbox,
-    // мировые debug-подписи и т. п.), иначе переворачивается вместе с пикселями.
-    // Сохраняем исходную координату и выводим его поверх уже отражённой сцены.
+    // T's selected-NPC overlay is emitted by oCNpc::ShowDebugInfo, not the
+    // routine-NPC screen text path. Its lower perception table stays native.
+    if (MirrorOn() && g_inNpcDebugInfo && self) {
+        const bool mirrorNpcLine = y < 6000;
+        if (g_mainWorldPass && g_worldDepth > 0) {
+            DeferredWorldPrint item;
+            item.view = self;
+            item.x = x;
+            item.y = y;
+            item.width = self->FontSize(const_cast<zSTRING&>(s));
+            item.mirrorX = mirrorNpcLine;
+            item.text = s;
+            g_deferredWorldPrints.push_back(item);
+            return;
+        }
+        if (mirrorNpcLine) {
+            int w = self->FontSize(const_cast<zSTRING&>(s));
+            x = GoMirrorXVirtual(self, x, w);
+        }
+        Ivk_View_Print(self, edx, x, y, s);
+        return;
+    }
+
+    // World labels are replayed after the scene flip. Project() distinguishes
+    // projected 3D labels (fbbox) from fixed-position HUD debug text (G).
     if (MirrorOn() && g_mainWorldPass && g_worldDepth > 0 && self) {
         DeferredWorldPrint item;
         item.view = self;
         item.x = x;
         item.y = y;
         item.width = self->FontSize(const_cast<zSTRING&>(s));
-        item.mirrorX = !g_inDebugHudPass;
+
+        bool isProjected = false;
+        if (g_lastProjectFrame == g_frame) {
+            const int projectedX = self->anx((int)(g_lastProjectX + 0.5f));
+            const int diffLeft = projectedX - x;
+            const int diffCenter = projectedX - (x + item.width / 2);
+            isProjected = (diffLeft >= -16 && diffLeft <= 16) ||
+                          (diffCenter >= -16 && diffCenter <= 16);
+        }
+        item.mirrorX = !g_inDebugHudPass && isProjected;
         item.text = s;
         g_deferredWorldPrints.push_back(item);
         return;
@@ -1501,16 +1536,37 @@ void FlushDeferredWorldPrints() {
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s);
 CInvoke<zCViewText*(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_CreateText3(0x007AA2B0, &Hook_View_CreateText3, IvkEnabled(Engine_G2A));
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s) {
-    // Restore the original world-pass behavior: text created while rendering
-    // the 3D world is positioned over the mirrored scene, except G debug HUD.
+    // Keep G's fixed HUD text in place; only mirror text anchored to a recent
+    // camera projection, using the same left/center alignment test as Print.
     if (MirrorOn() && g_mainWorldPass && g_worldDepth > 0 && self) {
-        int w = self->FontSize(const_cast<zSTRING&>(s));
-        if (!g_inDebugHudPass) x = GoMirrorXVirtual(self, x, w);
+        const int w = self->FontSize(const_cast<zSTRING&>(s));
+        bool isProjected = false;
+        if (g_lastProjectFrame == g_frame) {
+            const int projectedX = self->anx((int)(g_lastProjectX + 0.5f));
+            const int diffLeft = projectedX - x;
+            const int diffCenter = projectedX - (x + w / 2);
+            isProjected = (diffLeft >= -16 && diffLeft <= 16) ||
+                          (diffCenter >= -16 && diffCenter <= 16);
+        }
+        if (!g_inDebugHudPass && isProjected)
+            x = GoMirrorXVirtual(self, x, w);
     }
     else {
         MaybeMirrorLabel(self, x, y, s);
     }
     return Ivk_View_CreateText3(self, edx, x, y, s);
+}
+
+// zCCamera::Project is the reliable anchor signal for world-space labels.
+// G's fixed debug HUD does not project; fbbox does.
+void __fastcall Hook_Camera_Project(zCCamera* self, void* edx, zVEC3 const* const v, float& x, float& y);
+CInvoke<void(__fastcall*)(zCCamera*, void*, zVEC3 const* const, float&, float&)> Ivk_Camera_Project(0x00530030, &Hook_Camera_Project, IvkEnabled(Engine_G2A));
+void __fastcall Hook_Camera_Project(zCCamera* self, void* edx, zVEC3 const* const v, float& x, float& y) {
+    Ivk_Camera_Project(self, edx, v, x, y);
+    if (g_mainWorldPass && g_worldDepth > 0) {
+        g_lastProjectX = x;
+        g_lastProjectFrame = g_frame;
+    }
 }
 
 // ───────────────────────── Контекстные хуки debug / waypoint ─────────────────────────
@@ -1524,12 +1580,13 @@ void __fastcall Hook_Game_ShowDebugInfos(oCGame* self, void* edx) {
 }
 
 void __fastcall Hook_Npc_ShowDebugInfo(oCNpc* self, void* edx, zCCamera* cam);
-CInvoke<void(__fastcall*)(oCNpc*, void*, zCCamera*)> Ivk_Npc_ShowDebugInfo(0x0075F0F0, &Hook_Npc_ShowDebugInfo, IvkEnabled(Engine_G2A));
+CInvoke<void(__fastcall*)(oCNpc*, void*, zCCamera*)> Ivk_Npc_ShowDebugInfo(0x00740B00, &Hook_Npc_ShowDebugInfo, IvkEnabled(Engine_G2A));
 void __fastcall Hook_Npc_ShowDebugInfo(oCNpc* self, void* edx, zCCamera* cam) {
-    bool prev = g_inDebugHudPass;
-    g_inDebugHudPass = true;
+    const bool prev = g_inNpcDebugInfo;
+    if (MirrorOn() && ogame && self == ogame->debugNpc)
+        g_inNpcDebugInfo = true;
     Ivk_Npc_ShowDebugInfo(self, edx, cam);
-    g_inDebugHudPass = prev;
+    g_inNpcDebugInfo = prev;
 }
 
 void __fastcall Hook_Npc_ShowState(oCNpc* self, void* edx, int a, int b);
