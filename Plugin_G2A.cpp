@@ -48,8 +48,6 @@ int g_lastProjectFrame = -1;
 bool g_inWayNetDraw = false;         // Scope waypoint line mirroring
 bool g_wayNetLineFlushPending = false;
 int g_wayNetLineFlushFrame = -1;
-bool g_wayNetRendererDrawSeen = false;
-int g_zbufMirroredFrame = -1;
 
 // Print-тексты, созданные во время рендера основного мира, выводятся после FLIP:
 // координаты отражаются, но сами глифы остаются читаемыми.
@@ -1497,7 +1495,7 @@ void __fastcall Hook_Npc_ShowState(oCNpc* self, void* edx, int a, int b) {
 }
 
 // zCWayNet::Draw(zCCamera*) emits labels and submits waypoint edges to Line3D.
-// Labels are handled in screen space; the vanilla grid is corrected at DrawLineZ.
+// Labels are handled in screen space; cached geometry is flushed before the scene flip.
 void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam);
 CInvoke<void(__fastcall*)(zCWayNet*, void*, zCCamera*)> Ivk_WayNet_Draw(0x007AD870, &Hook_WayNet_Draw, IvkEnabled(Engine_G2A));
 void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
@@ -1510,8 +1508,8 @@ void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
     g_inWayNetDraw = prev;
 }
 
-// Line3D is the actual waypoint-grid path in vanilla D3D7. Mark the cache
-// so a later Flush can keep the renderer-side X correction scoped correctly.
+// Line3D is the waypoint-grid path in vanilla D3D7. Mark its cache so it can
+// be flushed before the scene flip, while the original Z-buffer is valid.
 void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags);
 CInvoke<void(__fastcall*)(zCLineCache*, void*, zVEC3 const&, zVEC3 const&, zCOLOR, int)> Ivk_LineCache_Line3D(0x0050B450, &Hook_LineCache_Line3D, IvkEnabled(Engine_G2A));
 void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags) {
@@ -1525,9 +1523,8 @@ void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const&
 void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view);
 CInvoke<void(__fastcall*)(zCLineCache*, void*, zCViewBase*)> Ivk_LineCache_Flush(0x0050B3B0, &Hook_LineCache_Flush, IvkEnabled(Engine_G2A));
 void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view) {
-    // Normally the waypoint cache was already flushed at the end of the world
-    // pass, before the mirror. Keep the original hook as a transparent fallback
-    // for line batches submitted outside the main world pass.
+    // Waypoint lines are flushed explicitly before the scene flip. Preserve the
+    // engine's normal flush behavior for every other batch.
     Ivk_LineCache_Flush(self, edx, view);
 }
 
