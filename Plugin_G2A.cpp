@@ -1416,6 +1416,15 @@ void __fastcall Hook_Game_ShowDebugInfos(oCGame* self, void* edx) {
     g_inDebugHudPass = prev;
 }
 
+void __fastcall Hook_Npc_ShowDebugInfo(oCNpc* self, void* edx, zCCamera* cam);
+CInvoke<void(__fastcall*)(oCNpc*, void*, zCCamera*)> Ivk_Npc_ShowDebugInfo(0x0075F0F0, &Hook_Npc_ShowDebugInfo, IvkEnabled(Engine_G2A));
+void __fastcall Hook_Npc_ShowDebugInfo(oCNpc* self, void* edx, zCCamera* cam) {
+    bool prev = g_inDebugHudPass;
+    g_inDebugHudPass = true;
+    Ivk_Npc_ShowDebugInfo(self, edx, cam);
+    g_inDebugHudPass = prev;
+}
+
 void __fastcall Hook_Npc_ShowState(oCNpc* self, void* edx, int a, int b);
 CInvoke<void(__fastcall*)(oCNpc*, void*, int, int)> Ivk_Npc_ShowState(0x0073F010, &Hook_Npc_ShowState, IvkEnabled(Engine_G2A));
 void __fastcall Hook_Npc_ShowState(oCNpc* self, void* edx, int a, int b) {
