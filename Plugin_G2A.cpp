@@ -184,103 +184,6 @@ bool MirrorByLock(IDirectDrawSurface7* s) {
     return ok;
 }
 
-// D3D7 stores scene visibility in an attached Z-buffer. Mirror it only in
-// frames where Alt+U actually submits waypoint Line3D geometry.
-bool MirrorAttachedZBuffer(IDirectDrawSurface7* renderTarget) {
-    if (!renderTarget) return false;
-
-    DDSCAPS2 caps;
-    ZeroMemory(&caps, sizeof(caps));
-    caps.dwCaps = DDSCAPS_ZBUFFER;
-
-    IDirectDrawSurface7* zbuf = NULL;
-    HRESULT hr = renderTarget->GetAttachedSurface(&caps, &zbuf);
-    if (FAILED(hr) || !zbuf) return false;
-
-    DDSURFACEDESC2 d;
-    ZeroMemory(&d, sizeof(d));
-    d.dwSize = sizeof(d);
-    hr = zbuf->Lock(NULL, &d, DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR, NULL);
-    if (FAILED(hr)) {
-        zbuf->Release();
-        return false;
-    }
-    if (!d.lpSurface) {
-        zbuf->Unlock(NULL);
-        zbuf->Release();
-        return false;
-    }
-
-    BYTE* base = (BYTE*)d.lpSurface;
-    // Z surfaces report their depth in dwZBufferBitDepth; some drivers also
-    // populate dwRGBBitCount, so retain it as a fallback.
-    const DWORD bpp = d.ddpfPixelFormat.dwZBufferBitDepth
-        ? d.ddpfPixelFormat.dwZBufferBitDepth
-        : d.ddpfPixelFormat.dwRGBBitCount;
-    bool ok = d.dwWidth > 1 && (bpp == 16 || bpp == 24 || bpp == 32);
-    if (ok && bpp == 32) {
-        for (DWORD y = 0; y < d.dwHeight; ++y) {
-            DWORD* row = (DWORD*)(base + (INT_PTR)y * d.lPitch);
-            for (DWORD x = 0; x < d.dwWidth / 2; ++x) {
-                DWORD t = row[x];
-                row[x] = row[d.dwWidth - 1 - x];
-                row[d.dwWidth - 1 - x] = t;
-            }
-        }
-    }
-    else if (ok && bpp == 16) {
-        for (DWORD y = 0; y < d.dwHeight; ++y) {
-            WORD* row = (WORD*)(base + (INT_PTR)y * d.lPitch);
-            for (DWORD x = 0; x < d.dwWidth / 2; ++x) {
-                WORD t = row[x];
-                row[x] = row[d.dwWidth - 1 - x];
-                row[d.dwWidth - 1 - x] = t;
-            }
-        }
-    }
-    else if (ok) { // uncommon 24-bit Z surface
-        for (DWORD y = 0; y < d.dwHeight; ++y) {
-            BYTE* row = base + (INT_PTR)y * d.lPitch;
-            for (DWORD x = 0; x < d.dwWidth / 2; ++x) {
-                BYTE* l = row + (size_t)x * 3;
-                BYTE* r = row + (size_t)(d.dwWidth - 1 - x) * 3;
-                BYTE t0 = l[0], t1 = l[1], t2 = l[2];
-                l[0] = r[0]; l[1] = r[1]; l[2] = r[2];
-                r[0] = t0; r[1] = t1; r[2] = t2;
-            }
-        }
-    }
-
-    zbuf->Unlock(NULL);
-    zbuf->Release();
-    return ok;
-}
-
-void MirrorWayNetDepthOnce() {
-    const bool needDepthMirror = g_inWayNetDraw ||
-        (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame);
-    if (!MirrorOn() || !FlipModeActive() || !needDepthMirror ||
-        g_zbufMirroredFrame == g_frame) return;
-
-    // Mark the attempt first: a failed Lock must not stall every line in the
-    // same waypoint batch by repeatedly locking the surface.
-    g_zbufMirroredFrame = g_frame;
-    zCRnd_D3D* rnd = (zCRnd_D3D*)zrenderer;
-    IDirectDrawSurface7* rt = AcquireTarget();
-    if (!rnd || !rt) {
-        if (rt) rt->Release();
-        return;
-    }
-
-    // D3D7 surfaces cannot safely be CPU-locked during an active scene.
-    rnd->EndFrame();
-    bool ok = MirrorAttachedZBuffer(rt);
-    rnd->BeginFrame();
-    rt->Release();
-    if (!ok) Log("WayNet: attached Z-buffer mirror failed");
-}
-
-
 // ───────────────────────── GD3D11: доступ к настоящему контексту ─────────────────────────
 // V1.6.0 хукал «пробный» контекст через ПРАВИЛЬНЫЕ слоты 43/44,
 // но это был не контекст GD3D11. В V1.7.1 при переносе hook на реальный
@@ -1540,7 +1443,10 @@ zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int
     // is needed for deferred Print calls, where G and fbbox share the same path.
     if (MirrorOn() && g_mainWorldPass && g_worldDepth > 0 && self) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
-        if (!g_inDebugHudPass) x = GoMirrorXVirtual(self, x, w);
+        // T's NPC overlay is emitted inside ShowDebugInfos (the G debug pass),
+        // but unlike G it is world-anchored and must follow the mirrored NPC.
+        if (!g_inDebugHudPass || g_inNpcDebugInfo)
+            x = GoMirrorXVirtual(self, x, w);
     }
     else {
         MaybeMirrorLabel(self, x, y, s);
@@ -1597,34 +1503,11 @@ CInvoke<void(__fastcall*)(zCWayNet*, void*, zCCamera*)> Ivk_WayNet_Draw(0x007AD8
 void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
     bool prev = g_inWayNetDraw;
     bool prevLabels = g_mirrorScreenPrintX;
-    bool prevDrawSeen = g_wayNetRendererDrawSeen;
-    g_wayNetRendererDrawSeen = false;
     g_inWayNetDraw = MirrorOn();
     g_mirrorScreenPrintX = MirrorOn();
     Ivk_WayNet_Draw(self, edx, cam);
-    // Immediate Line3D calls have already reached DrawLineZ; otherwise the
-    // line cache will be mirrored when it is flushed later in the frame.
-    if (g_wayNetRendererDrawSeen) g_wayNetLineFlushPending = false;
-    g_wayNetRendererDrawSeen = prevDrawSeen;
     g_mirrorScreenPrintX = prevLabels;
     g_inWayNetDraw = prev;
-}
-
-// Vanilla D3D7 draws waypoint Line3D segments through DrawLineZ after the
-// scene backbuffer has already been mirrored. Correct projected pixel X here;
-// pending line-cache flushes are limited to the frame that submitted Line3D.
-void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color);
-CInvoke<void(__fastcall*)(zCRnd_D3D*, void*, float, float, float, float, float, float, zCOLOR)> Ivk_RndD3D_DrawLineZ(0x0064DB00, &Hook_RndD3D_DrawLineZ, IvkEnabled(Engine_G2A));
-void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color) {
-    if (g_inWayNetDraw || (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame))
-        MirrorWayNetDepthOnce();
-    if (MirrorOn() && FlipModeActive() && (g_inWayNetDraw || (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame)) && zrenderer && zrenderer->vid_xdim > 0) {
-        if (g_inWayNetDraw) g_wayNetRendererDrawSeen = true;
-        float width = (float)zrenderer->vid_xdim;
-        x1 = width - x1;
-        x2 = width - x2;
-    }
-    Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
 }
 
 // Line3D is the actual waypoint-grid path in vanilla D3D7. Mark the cache
@@ -1642,10 +1525,10 @@ void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const&
 void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view);
 CInvoke<void(__fastcall*)(zCLineCache*, void*, zCViewBase*)> Ivk_LineCache_Flush(0x0050B3B0, &Hook_LineCache_Flush, IvkEnabled(Engine_G2A));
 void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view) {
-    bool pending = g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame;
-    if (pending) MirrorWayNetDepthOnce();
+    // Normally the waypoint cache was already flushed at the end of the world
+    // pass, before the mirror. Keep the original hook as a transparent fallback
+    // for line batches submitted outside the main world pass.
     Ivk_LineCache_Flush(self, edx, view);
-    if (pending) g_wayNetLineFlushPending = false;
 }
 
 // ───────────────────────── Клавиши: влево <-> вправо ─────────────────────────
@@ -1709,6 +1592,15 @@ void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
     }
 
     Ivk_World_Render(self, edx, cam);
+
+    // WayNet Line3D geometry is cached by zCLineCache. Flush it while the
+    // original scene and Z-buffer are still aligned, before either GPU flip.
+    // The engine's later flush then sees an empty cache.
+    if (main && FlipModeActive() && g_wayNetLineFlushPending &&
+        g_wayNetLineFlushFrame == g_frame && zlineCache && screen) {
+        zlineCache->Flush(screen);
+        g_wayNetLineFlushPending = false;
+    }
 
     // Как и ванильный GPU-FLIP, отражаем уже готовый мир до начала UI-фазы.
     // Не используем Present: там HUD/ImGui уже могут быть частью backbuffer.
