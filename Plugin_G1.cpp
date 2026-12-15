@@ -1,7 +1,7 @@
 // zMiniPlugs — набор мини-плагинов на Union SDK (Gothic 1, Classic).
 // Порт с Plugin_G2A.cpp: те же опции, команды консоли и горячие клавиши.
 // Отличия от G2A: адреса хуков (G1 Classic), блокировка экрана статуса при Alt+B
-// и другой способ подъёма NPC при воскрешении (штатное событие EV_STANDUP).
+// и воскрешение NPC через штатное скриптовое состояние ZS_Unconscious.
 //
 // Опции (секция [zMiniPlugs] в Gothic.ini):
 //   ImmortalOff — пока включён, NPC не бессмертны (бит NPC_FLAG_IMMORTAL снимается).
@@ -122,11 +122,11 @@ static void PressJ() {
     PressMarvinKey(KEY_J);
 }
 
-// ---- Отложенный возврат NPC к распорядку дня ----
-// В G1 NPC не встаёт сам. Подъём запускается штатным событием EV_STANDUP (так же, как поднимается
-// опрокинутый в бою), а если оно не помогло — анимация t_fallen_2_stand / t_fallenb_2_stand запускается
-// вручную. Очередь событий (EM) и AI-состояние (ZS_DEAD) сбрасываются и запускается
-// распорядок ТОЛЬКО после подъёма: иначе движок резко поднимает NPC без анимации.
+// ---- Запасной вариант подъёма: отложенный возврат NPC к распорядку дня ----
+// Используется, только если в скриптах нет состояния ZS_Unconscious. Подъём запускается штатным
+// событием EV_STANDUP, а если оно не помогло — анимация t_fallen_2_stand / t_fallenb_2_stand запускается
+// вручную. Очередь событий (EM) и AI-состояние сбрасываются и запускается распорядок
+// ТОЛЬКО после подъёма.
 struct MiniDelayedRtn {
     oCNpc* npc;
     int    age;
@@ -190,7 +190,7 @@ static void ProcessDelayedRtns() {
                 standAni = ac->t_fallen_2_stand;
         }
 
-        // 1. Штатное событие подъёма (как при подъёме после нокаута)
+        // 1. Штатное событие подъёма
         if (!g_delayedRtns[i].standStarted && age >= MINI_STAND_START_FRAME) {
             zCEventManager* em = npc->GetEM();
             if (em) {
@@ -235,8 +235,10 @@ static void ProcessDelayedRtns() {
 }
 
 // ---- cheat resurrect ----
-// NPC: HP = 1, BS_LIE, анимация Fallen/FallenB, затем подъём; после него сбрасываются
-// EM и AI-состояние и запускается распорядок. ГГ: всё сразу.
+// NPC: HP = 1, BS_LIE, анимация Fallen/FallenB, а дальше NPC переводится в штатное
+// скриптовое состояние ZS_Unconscious (в него ядро игры само вводит опрокинутых NPC): его
+// цикл и ZS_Unconscious_End сами поднимают NPC с анимацией и возвращают его к распорядку. Если состояния
+// в скриптах нет — запасной вариант (очередь выше). ГГ: всё сразу.
 // Также возвращается штатный режим выравнивания по поверхности (zMV_DO_SURFACE_ALIGN):
 // у мёртвого тело наклоняется по склону, и этот режим сам не возвращается.
 static bool ResurrectFocus() {
@@ -268,8 +270,10 @@ static bool ResurrectFocus() {
     if (ac)
         ac->SetPhysicsEnabled(1);
 
-    // 2. Здоровье и BS_LIE. Для NPC очередь событий не чистим до конца подъёма.
+    // 2. Здоровье, сброс событий и мёртвого AI-состояния, телосложение BS_LIE
     target->attribute[0] = 1;           // NPC_ATR_HITPOINTS
+    target->ClearEM();
+    target->state.ClearAIState();
     target->SetBodyState(MINI_BS_LIE);
 
     // 3. Лежачая фаза, из которой персонаж встаёт
@@ -281,13 +285,15 @@ static bool ResurrectFocus() {
             model->StartAni(fallenAni, 0);
     }
 
-    // 4. ГГ — возвращаем управление сразу; NPC — подъём и сброс AI после него
+    // 4. ГГ — возвращаем управление сразу; NPC — штатное состояние «без сознания»
     if (target == player) {
-        target->ClearEM();
-        target->state.ClearAIState();
         target->SetMovLock(0);
     } else {
-        QueueDelayedRtn(target, deadB);
+        int zsUnconscious = parser ? parser->GetIndex("ZS_UNCONSCIOUS") : 0;
+        if (zsUnconscious > 0)
+            target->state.StartAIState(zsUnconscious, 0, 0, 1.0f, 0);
+        else
+            QueueDelayedRtn(target, deadB);
     }
 
     // Возвращаем нейтральное лицо
