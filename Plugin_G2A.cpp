@@ -1563,8 +1563,8 @@ void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, floa
     Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
 }
 
-// Line3D is the waypoint-grid path in vanilla D3D7. Mark its cache so it can
-// be flushed before the scene flip, while the original Z-buffer is valid.
+// Line3D is the waypoint-grid path in vanilla D3D7. Mark the pending line-cache
+// batch so DrawLineZ can mirror its segments when the engine performs its normal flush.
 void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags);
 CInvoke<void(__fastcall*)(zCLineCache*, void*, zVEC3 const&, zVEC3 const&, zCOLOR, int)> Ivk_LineCache_Line3D(0x0050B450, &Hook_LineCache_Line3D, IvkEnabled(Engine_G2A));
 void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags) {
