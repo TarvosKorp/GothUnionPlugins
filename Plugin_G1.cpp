@@ -246,8 +246,27 @@ static bool ResurrectFocus() {
         target->aiscriptvars[MINI_AIV_WASDEFEATEDBYSC] = 1;
         target->enemy = Null;
         int zsUnconscious = parser ? parser->GetIndex("ZS_UNCONSCIOUS") : 0;
-        if (zsUnconscious > 0)
+        if (zsUnconscious > 0) {
+            // В G1 B_UnconciousXP() всегда выдаёт XP за монстра, независимо
+            // от AIV_WASDEFEATEDBYSC. Init ZS_Unconscious выполняется внутри
+            // StartAIState, поэтому сохраняем и сразу возвращаем все затронутые
+            // B_GiveXP() параметры ГГ.
+            unsigned long oldExp = player->experience_points;
+            unsigned long oldExpNext = player->experience_points_next_level;
+            unsigned long oldLp = player->learn_points;
+            int oldLevel = player->level;
+            int oldHp = player->attribute[NPC_ATR_HITPOINTS];
+            int oldHpMax = player->attribute[NPC_ATR_HITPOINTSMAX];
+
             target->state.StartAIState(zsUnconscious, 0, 0, 1.0f, 0);
+
+            player->experience_points = oldExp;
+            player->experience_points_next_level = oldExpNext;
+            player->learn_points = oldLp;
+            player->level = oldLevel;
+            player->attribute[NPC_ATR_HITPOINTS] = oldHp;
+            player->attribute[NPC_ATR_HITPOINTSMAX] = oldHpMax;
+        }
     }
 
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
