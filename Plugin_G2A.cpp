@@ -182,6 +182,52 @@ bool MirrorByLock(IDirectDrawSurface7* s) {
     return ok;
 }
 
+// D3D7 keeps the scene's visibility in a separate attached Z-buffer. The
+// color target is mirrored before waypoint Line3D is flushed, so mirror the
+// depth samples as well; disabling ZENABLE would incorrectly draw every line
+// through walls and VOBs instead of preserving the original occlusion.
+bool MirrorAttachedZBuffer(IDirectDrawSurface7* renderTarget) {
+    if (!renderTarget) return false;
+
+    DDSCAPS2 caps;
+    ZeroMemory(&caps, sizeof(caps));
+    caps.dwCaps = DDSCAPS_ZBUFFER;
+
+    IDirectDrawSurface7* zbuf = NULL;
+    HRESULT hr = renderTarget->GetAttachedSurface(&caps, &zbuf);
+    if (FAILED(hr) || !zbuf) return false;
+
+    DDSURFACEDESC2 d;
+    ZeroMemory(&d, sizeof(d));
+    d.dwSize = sizeof(d);
+    hr = zbuf->Lock(NULL, &d, DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR, NULL);
+    if (FAILED(hr) || !d.lpSurface) {
+        zbuf->Release();
+        return false;
+    }
+
+    const DWORD bytesPerPixel = (d.ddpfPixelFormat.dwRGBBitCount + 7) / 8;
+    bool ok = bytesPerPixel >= 2 && bytesPerPixel <= 4 && d.dwWidth > 1;
+    BYTE* base = (BYTE*)d.lpSurface;
+    if (ok) {
+        for (DWORD y = 0; y < d.dwHeight; ++y) {
+            BYTE* row = base + (ptrdiff_t)y * d.lPitch;
+            for (DWORD x = 0; x < d.dwWidth / 2; ++x) {
+                BYTE* left = row + (size_t)x * bytesPerPixel;
+                BYTE* right = row + (size_t)(d.dwWidth - 1 - x) * bytesPerPixel;
+                BYTE tmp[4];
+                memcpy(tmp, left, bytesPerPixel);
+                memcpy(left, right, bytesPerPixel);
+                memcpy(right, tmp, bytesPerPixel);
+            }
+        }
+    }
+
+    zbuf->Unlock(NULL);
+    zbuf->Release();
+    return ok;
+}
+
 
 // ───────────────────────── GD3D11: доступ к настоящему контексту ─────────────────────────
 // V1.6.0 хукал «пробный» контекст через ПРАВИЛЬНЫЕ слоты 43/44,
@@ -1076,6 +1122,13 @@ void MirrorFrame(bool inScene) {
     if (!ok) {
         if (inScene) rnd->EndFrame();
         ok = MirrorByLock(rt);
+        if (ok) MirrorAttachedZBuffer(rt);
+        if (inScene) rnd->BeginFrame();
+    }
+    else {
+        // GfFlip has reopened the scene before returning when inScene is true.
+        if (inScene) rnd->EndFrame();
+        MirrorAttachedZBuffer(rt);
         if (inScene) rnd->BeginFrame();
     }
     rt->Release();
@@ -1330,22 +1383,38 @@ inline bool ShouldMirrorLabel() {
 }
 
 bool IsNonCenteredScreenLabel(zCView* self, int x, const zSTRING& s) {
-    if (!self || self != screen || zCView::modal) return false;
+    if (!self || zCView::modal) return false;
+    int viewWidth = self->vsizex > 0 ? self->vsizex : 8192;
     int w = self->FontSize(const_cast<zSTRING&>(s));
-    int centeredX = (8192 - w) / 2;
+    int centeredX = (viewWidth - w) / 2;
     int dx = x - centeredX;
     return dx < -2 || dx > 2; // preserve PrintTimedCXY and other centered notices
 }
 
+bool ContainsRoutineNpcMarker(const zSTRING& s) {
+    const char* text = s.ToChar();
+    if (!text || !text[0]) return false;
+    static const char* markers[] = { "REF:", "SL:", "AI:", "WP:", "FP:", "PHASE:", "ZS_" };
+    for (const char* p = text; *p; ++p) {
+        for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); ++i) {
+            size_t n = strlen(markers[i]);
+            if (_strnicmp(p, markers[i], n) == 0) return true;
+        }
+    }
+    return false;
+}
+
 bool IsRoutineNpcScreenLabel(zCView* self, int x, int y, const zSTRING& s) {
-    if (!ShouldMirrorLabel() || !IsNonCenteredScreenLabel(self, x, s) || !ogame || !ogame->showRoutineNpc) return false;
-    if (y < 0 || y >= 4096) return false; // routine/debug overlay occupies the upper screen region
-    return true;
+    (void)y; // T-mode labels can be emitted by child views and below the upper half.
+    if (!MirrorOn() || !self || zCView::modal || !ogame || !ogame->showRoutineNpc) return false;
+    if (!ContainsRoutineNpcMarker(s)) return false;
+    return IsNonCenteredScreenLabel(self, x, s);
 }
 
 void MaybeMirrorLabel(zCView* self, int& x, int y, const zSTRING& s) {
-    if (!ShouldMirrorLabel() || !self || g_inDebugHudPass) return;
-    if (IsRoutineNpcScreenLabel(self, x, y, s) || (g_mirrorScreenPrintX && IsNonCenteredScreenLabel(self, x, s))) {
+    if (!MirrorOn() || !self || g_inDebugHudPass) return;
+    if (IsRoutineNpcScreenLabel(self, x, y, s) ||
+        (ShouldMirrorLabel() && g_mirrorScreenPrintX && IsNonCenteredScreenLabel(self, x, s))) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
         x = GoMirrorXVirtual(self, x, w);
         return;
@@ -1385,8 +1454,14 @@ void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING c
         item.y = y;
         item.width = self->FontSize(const_cast<zSTRING&>(s));
         int projectedX = self->anx((int)(g_lastProjectX + 0.5f));
-        int projectDelta = projectedX - x;
-        item.mirrorX = !g_inDebugHudPass && g_lastProjectFrame == g_frame && projectDelta >= -2 && projectDelta <= 2;
+        bool projectedText = false;
+        if (g_lastProjectFrame == g_frame) {
+            // Some 3D labels are left-aligned at the projection; fbbox instead
+            // centers its text around that point (x ~= projectedX - width/2).
+            projectedText = projectedX >= x - 4 && projectedX <= x + item.width + 4;
+        }
+        bool routineText = IsRoutineNpcScreenLabel(self, x, y, s);
+        item.mirrorX = !g_inDebugHudPass && (projectedText || routineText);
         item.text = s;
         g_deferredWorldPrints.push_back(item);
         return;
@@ -1413,7 +1488,7 @@ zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int
         x = GoMirrorXVirtual(self, x, w);
         return Ivk_View_CreateText3(self, edx, x, y, s);
     }
-    if (ShouldMirrorLabel() && !g_inDebugHudPass && g_mirrorScreenPrintX && IsNonCenteredScreenLabel(self, x, s)) {
+    if (!g_inDebugHudPass && ShouldMirrorLabel() && g_mirrorScreenPrintX && IsNonCenteredScreenLabel(self, x, s)) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
         x = GoMirrorXVirtual(self, x, w);
         return Ivk_View_CreateText3(self, edx, x, y, s);
