@@ -237,18 +237,22 @@ static bool ResurrectFocus() {
         target->state.ClearAIState();
         target->SetMovLock(0);
         oCNpcFocus::SetFocusMode(FOCUS_NORMAL);
-    } else {
-        // Не выдаём ГГ роль победителя: ZS_Unconscious получает самого NPC как other/victim.
-        // Для человеческих NPC флаг AIV_WASDEFEATEDBYSC дополнительно блокирует B_UnconciousXP.
-        // Сохраняем исходный флаг и вернём его после штатного подъёма.
+    } else if (target->IsHuman()) {
+        // Для людей используем штатный ZS_Unconscious: он выдерживает таймер
+        // бессознательности и вызывает AI_StandUp() в End.
+        // Флаг предотвращает повторную выдачу XP из B_UnconciousXP().
+        // other/victim передаём только через StartAIState: прямое присваивание
+        // полей состояния обходит управление ссылками zCObject.
         QueueDelayedRtn(target);
         target->aiscriptvars[MINI_AIV_WASDEFEATEDBYSC] = 1;
         target->enemy = Null;
-        target->state.parOther = target;
-        target->state.parVictim = target;
         int zsUnconscious = parser ? parser->GetIndex("ZS_UNCONSCIOUS") : 0;
         if (zsUnconscious > 0)
             target->state.StartAIState(zsUnconscious, 0, 0, 1.0f, 0);
+    } else {
+        // ZS_Unconscious — человеческое состояние. Для монстров не запускаем
+        // его скриптовую XP-логику и сразу возвращаем обычный распорядок.
+        target->state.StartRtnState(1);
     }
 
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
