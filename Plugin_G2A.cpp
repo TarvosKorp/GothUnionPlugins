@@ -201,7 +201,12 @@ bool MirrorAttachedZBuffer(IDirectDrawSurface7* renderTarget) {
     ZeroMemory(&d, sizeof(d));
     d.dwSize = sizeof(d);
     hr = zbuf->Lock(NULL, &d, DDLOCK_WAIT | DDLOCK_SURFACEMEMORYPTR, NULL);
-    if (FAILED(hr) || !d.lpSurface) {
+    if (FAILED(hr)) {
+        zbuf->Release();
+        return false;
+    }
+    if (!d.lpSurface) {
+        zbuf->Unlock(NULL);
         zbuf->Release();
         return false;
     }
@@ -211,7 +216,7 @@ bool MirrorAttachedZBuffer(IDirectDrawSurface7* renderTarget) {
     BYTE* base = (BYTE*)d.lpSurface;
     if (ok) {
         for (DWORD y = 0; y < d.dwHeight; ++y) {
-            BYTE* row = base + (ptrdiff_t)y * d.lPitch;
+            BYTE* row = base + (INT_PTR)y * d.lPitch;
             for (DWORD x = 0; x < d.dwWidth / 2; ++x) {
                 BYTE* left = row + (size_t)x * bytesPerPixel;
                 BYTE* right = row + (size_t)(d.dwWidth - 1 - x) * bytesPerPixel;
