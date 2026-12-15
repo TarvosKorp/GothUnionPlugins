@@ -1,6 +1,7 @@
 // zMiniPlugs — набор мини-плагинов на Union SDK (Gothic 1, Classic).
 // Порт с Plugin_G2A.cpp: те же опции, команды консоли и горячие клавиши.
-// Отличие — адрес хука zCConsole::Evaluate (0x006DB5D0 в G1 Classic).
+// Отличия от G2A: адреса хуков (G1 Classic), блокировка экрана статуса при Alt+B
+// и явный запуск анимации подъёма при воскрешении NPC.
 //
 // Опции (секция [zMiniPlugs] в Gothic.ini):
 //   ImmortalOff — пока включён, NPC не бессмертны (бит NPC_FLAG_IMMORTAL снимается).
@@ -47,6 +48,23 @@ static void MiniLog(const char* text) {
 // Короткое сообщение на экране в центре
 static void MiniPrint(const char* text) {
     if (screen) screen->PrintTimedCXY(text, 2500.0f, Null);
+}
+
+// ---- Блокировка экрана статуса ----
+// В G1 клавиша B открывает экран характеристик, и игра не учитывает Alt. Пока удерживается Alt
+// и включён «cheat marvin», открытие экрана статуса подавляется (Alt+B для edit abilities).
+void __fastcall Hook_oCNpc_OpenScreen_Status(oCNpc* _this, void* _edx);
+CInvoke<void(__fastcall*)(oCNpc*, void*)> Ivk_oCNpc_OpenScreen_Status(
+    0x0069A400,
+    Hook_oCNpc_OpenScreen_Status,
+    IVK_AUTO
+);
+
+void __fastcall Hook_oCNpc_OpenScreen_Status(oCNpc* _this, void* _edx) {
+    if (g_consoleAdds && g_marvinKeysOn &&
+        (zKeyPressed(KEY_LMENU) || zKeyPressed(KEY_RMENU)))
+        return;
+    Ivk_oCNpc_OpenScreen_Status(_this, _edx);
 }
 
 // ================= ImmortalOff =================
@@ -105,30 +123,38 @@ static void PressJ() {
 }
 
 // ---- Отложенный возврат NPC к распорядку дня ----
-// Сначала NPC сам плавно встаёт (s_fallen / s_fallenb -> T_FALLEN_2_STAND). Сброс AI-состояния
-// (ZS_DEAD) и запуск распорядка делаем ТОЛЬКО после подъёма: если сбросить его сразу,
+// В G1 NPC не встаёт сам плавно, поэтому анимацию подъёма (t_fallen_2_stand / t_fallenb_2_stand)
+// запускаем явно через несколько кадров после воскрешения. Сброс AI-состояния (ZS_DEAD)
+// и запуск распорядка делаем ТОЛЬКО после окончания этой анимации: если сбросить его раньше,
 // движок резко поднимает NPC без анимации.
 struct MiniDelayedRtn {
     oCNpc* npc;
     int    age;
+    bool   deadB;         // лежал на спине (s_fallenb) или на животе (s_fallen)
+    bool   standStarted;  // анимация подъёма уже запущена
 };
 
-static const int MINI_RTN_MIN_FRAMES = 20;   // не раньше чем через столько кадров
-static const int MINI_RTN_TIMEOUT    = 600;  // предел ожидания подъёма
-static const int MINI_MAX_DELAYED    = 16;
+static const int MINI_STAND_START_FRAME = 3;    // через сколько кадров запускать подъём
+static const int MINI_RTN_MIN_FRAMES   = 20;   // не раньше чем через столько кадров
+static const int MINI_RTN_TIMEOUT      = 900;  // предел ожидания подъёма
+static const int MINI_MAX_DELAYED      = 16;
 static MiniDelayedRtn g_delayedRtns[MINI_MAX_DELAYED];
 static int g_delayedCount = 0;
 
-static void QueueDelayedRtn(oCNpc* npc) {
+static void QueueDelayedRtn(oCNpc* npc, bool deadB) {
     for (int i = 0; i < g_delayedCount; i++) {
         if (g_delayedRtns[i].npc == npc) {
             g_delayedRtns[i].age = 0;
+            g_delayedRtns[i].deadB = deadB;
+            g_delayedRtns[i].standStarted = false;
             return;
         }
     }
     if (g_delayedCount >= MINI_MAX_DELAYED) return;
     g_delayedRtns[g_delayedCount].npc = npc;
     g_delayedRtns[g_delayedCount].age = 0;
+    g_delayedRtns[g_delayedCount].deadB = deadB;
+    g_delayedRtns[g_delayedCount].standStarted = false;
     g_delayedCount++;
 }
 
@@ -149,9 +175,26 @@ static void ProcessDelayedRtns() {
 
         int age = ++g_delayedRtns[i].age;
 
-        // Ждём, пока NPC встанет на ноги
         oCAniCtrl_Human* ac = npc->anictrl;
-        bool risen = ac && !ac->IsFallen() && ac->IsStanding();
+        zCModel* model = npc->GetModel();
+        int standAni = 0;
+        if (ac)
+            standAni = g_delayedRtns[i].deadB ? ac->t_fallenb_2_stand : ac->t_fallen_2_stand;
+
+        // Явно запускаем анимацию подъёма с земли
+        if (!g_delayedRtns[i].standStarted && age >= MINI_STAND_START_FRAME && ac && model) {
+            model->StartAni(standAni, 0);
+            g_delayedRtns[i].standStarted = true;
+        }
+
+        // Анимация подъёма должна закончиться
+        bool animDone = true;
+        if (g_delayedRtns[i].standStarted && model) {
+            zCModelAni* a = model->GetAniFromAniID(standAni);
+            animDone = !(a && model->IsAniActive(a));
+        }
+
+        bool risen = ac && animDone && !ac->IsFallen() && ac->IsStanding();
 
         if (age < MINI_RTN_MIN_FRAMES || (!risen && age < MINI_RTN_TIMEOUT)) {
             i++;
@@ -165,7 +208,7 @@ static void ProcessDelayedRtns() {
 }
 
 // ---- cheat resurrect ----
-// NPC: HP = 1, BS_LIE, анимация Fallen/FallenB — NPC сам плавно встаёт, после чего сбрасывается
+// NPC: HP = 1, BS_LIE, анимация Fallen/FallenB, затем явный подъём; после него сбрасывается
 // AI-состояние и запускается распорядок. ГГ: всё сразу.
 // Также возвращается штатный режим выравнивания по поверхности (zMV_DO_SURFACE_ALIGN):
 // у мёртвого тело наклоняется по склону, и этот режим сам не возвращается.
@@ -207,12 +250,12 @@ static bool ResurrectFocus() {
     if (ac && model)
         model->StartAni(deadB ? ac->s_fallenb : ac->s_fallen, 0);
 
-    // 4. ГГ — возвращаем управление сразу; NPC — сброс AI после подъёма
+    // 4. ГГ — возвращаем управление сразу; NPC — явный подъём и сброс AI после него
     if (target == player) {
         target->state.ClearAIState();
         target->SetMovLock(0);
     } else {
-        QueueDelayedRtn(target);
+        QueueDelayedRtn(target, deadB);
     }
 
     // Возвращаем нейтральное лицо
