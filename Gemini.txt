@@ -1,0 +1,43 @@
+Отлично, по текущему коду и твоему описанию точно видны причины всех трёх моментов:
+1. Почему Set Fbbox стала «летать» (перестала зеркалиться по X):
+	• В Hook_View_Print GPT добавил проверку int projectDelta = projectedX - x; item.mirrorX = ... && projectDelta >= -2 && projectDelta <= 2;.
+	• Но для fbbox движок вычитает половину ширины текста (x = projectedX - width / 2) перед вызовом Print! Поэтому projectDelta равен width / 2 (десятки/сотни пикселей), а не ±2!
+2. Почему пустоты (Z-буфер) на сетке вейпоинтов Alt+U в ванилле не отразились:
+	• Линии сетки вейпоинтов (DrawLineZ) рисуются с проверкой глубины по Z-буферу! Сам цветовой кадр мы перевернули (MirrorFrame), а Z-буфер остался от неотзеркаленного мира! Поэтому красные линии в ванилле обрезаются «невидимыми» стенами из неотзеркаленного Z-буфера (в GD3D11 этого нет, потому что там вейпоинты рисуются без Z-теста).
+3. Почему облачко T (REF:7 / SL:0...) по-прежнему летает:
+	• В IsRoutineNpcScreenLabel проверяется if (y < 0 || y >= 4096) return false; и self == screen. Но в Gothic II облачко T (oCNpc::ShowState) либо рисуется через дочерний zCView (self != screen), либо его y уходит ниже 4096 (когда NPC близко/внизу экрана), либо оно вообще рендерится внутри zCWorld::Render (g_mainWorldPass)!
+Вот финальная точечная инструкция для GPT, которая закроет все три пункта:
+
+ТЗ на финальную доработку zMirrorWorld.cpp (V1.7.6+)
+
+
+1. Вернуть отзеркаливание координаты для set fbbox
+
+• Причина: В Hook_View_Print условие projectDelta >= -2 && projectDelta <= 2 отсекает fbbox, так как движок центрирует подпись относительно спроецированной точки (x = projectedX - item.width / 2).
+• Решение:
+	• Заменить проверку в Hook_View_Print на учёт центрирования (либо проверять оба варианта: abs(projectedX - x) <= 4 или abs((projectedX - item.width / 2) - x) <= 4, либо просто проверять g_lastProjectFrame == g_frame && !g_inDebugHudPass && self == screen, так как G-дебаг теперь уже корректно отсекается через g_inDebugHudPass).
+
+2. Убрать невидимую обрезку сетки вейпоинтов (Alt+U) старым Z-буфером в ванильном D3D7
+
+• Причина: В ванильном рендере zCRnd_D3D::DrawLineZ рисует линии вейпоинтов с включённым Z-тестом (D3DRENDERSTATE_ZENABLE), но Z-буфер не переворачивается при MirrorFrame, из-за чего линии перекрываются геометрией из неотзеркаленного кадра.
+• Решение:
+	• В Hook_RndD3D_DrawLineZ (когда MirrorOn() && FlipModeActive() && (g_inWayNetDraw || (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame))):
+	• Перед вызовом Ivk_RndD3D_DrawLineZ временно отключать тест глубины на устройстве D3D7 (IDirect3DDevice7* dev = zCRnd_D3D::xd3d_pd3dDevice7;), сохранив старое состояние:cpp
+DWORD oldZEnable = TRUE;
+if (dev) {
+    dev->GetRenderState(D3DRENDERSTATE_ZENABLE, &oldZEnable);
+    dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+}
+Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
+if (dev) dev->SetRenderState(D3DRENDERSTATE_ZENABLE, oldZEnable);
+Используйте код с осторожностью.
+	• Тогда сетка вейпоинтов в ванилле будет рисоваться поверх сцены без фантомных разрывов (как в GD3D11).
+
+3. Починить облачко T над NPC (REF:7 / SL:0...)
+
+• Причина: Облачко T может печататься не в корневой screen (а в дочерний zCView), либо иметь y >= 4096, либо вызываться во время zCWorld::Render.
+• Решение:
+	1. Убрать жёсткие ограничения self == screen и y < 4096 из IsRoutineNpcScreenLabel: когда ogame && ogame->showRoutineNpc != NULL и !zCView::modal, проверять все нецентрированные строки (IsNonCenteredScreenLabel, обобщённый на любой zCView* по self->vsizex), кроме строк из g_inDebugHudPass.
+	2. Кроме того, в Hook_View_Print (если облачко T всё же вызывается внутри g_mainWorldPass && g_worldDepth > 0) разрешать item.mirrorX = true, если ogame && ogame->showRoutineNpc != NULL && !g_inDebugHudPass (проверяя, что строка не является G-дебагом).
+	3. Для 100% точности распознавания строк облачка T (чтобы не задеть случайные элементы HUD при включённом T): проверять характерные маркеры строк состояния NPC ("REF:", "SL:", "AI:", "WP:", "FP:", "PHASE:" или имя рутины ZS_) — если строка содержит их, всегда зеркалить её X через GoMirrorXVirtual(self, x, w)!
+Нужна ли помощь в проверке сигнатур D3DRENDERSTATE_ZENABLE или других констант D3D7 в твоём окружении сборки?
