@@ -123,42 +123,30 @@ static void PressJ() {
 }
 
 // ---- Отложенный возврат NPC к распорядку дня ----
-// Анимацию подъёма запускаем вручную, не используя ZS_Unconscious:
-// это состояние Gothic 1 может начислять опыт за поражение NPC.
+// Как в G2A: NPC сам проходит переход из S_FALLEN в состояние стоя.
+// AI-state сбрасывается только после завершения подъёма, иначе движок мгновенно ставит NPC на ноги.
 struct MiniDelayedRtn {
     oCNpc* npc;
     int    age;
-    bool   deadB;
-    bool   sawLying;
-    bool   standStarted;
 };
 
 static const int MINI_RTN_MIN_FRAMES = 20;
-static const int MINI_RTN_TIMEOUT    = 300;
+static const int MINI_RTN_TIMEOUT    = 600;
 static const int MINI_MAX_DELAYED    = 16;
 static MiniDelayedRtn g_delayedRtns[MINI_MAX_DELAYED];
 static int g_delayedCount = 0;
 
-static void QueueDelayedRtn(oCNpc* npc, bool deadB) {
-    int idx = -1;
+static void QueueDelayedRtn(oCNpc* npc) {
     for (int i = 0; i < g_delayedCount; i++) {
         if (g_delayedRtns[i].npc == npc) {
-            idx = i;
-            break;
+            g_delayedRtns[i].age = 0;
+            return;
         }
     }
-
-    if (idx < 0) {
-        if (g_delayedCount >= MINI_MAX_DELAYED) return;
-        idx = g_delayedCount++;
-    }
-
-    MiniDelayedRtn& r = g_delayedRtns[idx];
-    r.npc = npc;
-    r.age = 0;
-    r.deadB = deadB;
-    r.sawLying = false;
-    r.standStarted = false;
+    if (g_delayedCount >= MINI_MAX_DELAYED) return;
+    g_delayedRtns[g_delayedCount].npc = npc;
+    g_delayedRtns[g_delayedCount].age = 0;
+    g_delayedCount++;
 }
 
 static void RemoveDelayed(int index) {
@@ -177,31 +165,7 @@ static void ProcessDelayedRtns() {
 
         int age = ++g_delayedRtns[i].age;
         oCAniCtrl_Human* ac = npc->anictrl;
-        zCModel* model = npc->GetModel();
-
-        int standAni = 0;
-        if (ac) {
-            standAni = g_delayedRtns[i].deadB ? ac->t_fallenb_2_stand : ac->t_fallen_2_stand;
-            if (standAni <= 0)
-                standAni = ac->t_fallen_2_stand;
-        }
-
-        // На втором кадре запускаем подъём вручную: AI не должен подменить анимацию.
-        if (!g_delayedRtns[i].standStarted && age >= 2 && model && standAni > 0) {
-            model->StartAni(standAni, 0);
-            g_delayedRtns[i].standStarted = true;
-        }
-
-        bool animPlaying = false;
-        if (model && standAni > 0) {
-            zCModelAni* a = model->GetAniFromAniID(standAni);
-            animPlaying = a && model->IsAniActive(a);
-        }
-
-        if (animPlaying || (ac && ac->IsFallen()))
-            g_delayedRtns[i].sawLying = true;
-
-        bool risen = g_delayedRtns[i].sawLying && ac && !animPlaying && !ac->IsFallen();
+        bool risen = ac && !ac->IsFallen() && ac->IsStanding();
 
         if (age < MINI_RTN_MIN_FRAMES || (!risen && age < MINI_RTN_TIMEOUT)) {
             i++;
@@ -209,16 +173,11 @@ static void ProcessDelayedRtns() {
         }
 
         RemoveDelayed(i);
-        npc->ClearEM();
         npc->state.ClearAIState();
         npc->state.StartRtnState(1);
     }
 }
 
-// ---- cheat resurrect ----
-// NPC: поднимаем над полом, восстанавливаем физику и вручную проигрываем анимацию подъёма.
-// ZS_Unconscious не используется, чтобы не запускать скриптовое начисление опыта.
-// ГГ: управление возвращается сразу.
 static bool ResurrectFocus() {
     if (!player) return false;
 
@@ -238,30 +197,24 @@ static bool ResurrectFocus() {
     // Какая анимация смерти активна (читаем ДО изменения состояния)
     bool deadB = false;
     if (ac)
-        deadB = ac->IsStateAniActive(ac->s_dead2) != 0 || ac->IsStateAniActive(ac->s_fallenb) != 0;
+        deadB = ac->IsStateAniActive(ac->s_dead2) != 0;
 
-    // 1. Слегка поднимаем тело над поверхностью до сброса наклона и включения физики.
-    // Это не даёт коллизии повторно войти в полигон пола на склоне.
-    zVEC3 pos = target->GetPositionWorld();
-    pos[1] += 25.0f;
-    target->SetCollDet(0);
-    target->SetPositionWorld(pos);
-    target->ResetXZRotationsWorld();
-    target->SetCollDet(1);
-
+    // Возвращаем штатное выравнивание по поверхности и физику.
+    // Смещение позиции и переключение collision detection здесь не нужны.
     if (ac)
         ac->zMV_DO_SURFACE_ALIGN = ac->defaultSurfaceAlign;
+    target->ResetXZRotationsWorld();
     target->SetPhysicsEnabled(1);
     if (ac)
         ac->SetPhysicsEnabled(1);
 
-    // 2. Здоровье и сброс мёртвого состояния без запуска скриптового unconscious.
+    // Сбрасываем события и задаём лежачее состояние, не запуская ZS_Unconscious.
     target->attribute[0] = 1;
     target->ClearEM();
-    target->state.ClearAIState();
     target->SetBodyState(MINI_BS_LIE);
 
-    // 3. Лежачая фаза, из которой персонаж встаёт
+    // Запускаем только S_FALLEN / S_FALLENB.
+    // Дальше NPC самостоятельно выбирает переход T_FALLEN_2_STAND по графу MDS.
     if (ac && model) {
         int fallenAni = deadB ? ac->s_fallenb : ac->s_fallen;
         if (fallenAni <= 0)
@@ -270,19 +223,16 @@ static bool ResurrectFocus() {
             model->StartAni(fallenAni, 0);
     }
 
-    // 4. ГГ — сразу; NPC — ждём завершения анимации подъёма.
     if (target == player) {
+        target->state.ClearAIState();
         target->SetMovLock(0);
+        oCNpcFocus::SetFocusMode(FOCUS_NORMAL);
     } else {
-        zCEventManager* em = target->GetEM();
-        if (em)
-            em->OnMessage(new oCMsgMovement(oCMsgMovement::EV_STANDUP, 0), target);
-        QueueDelayedRtn(target, deadB);
+        // Не сбрасываем AI-state до завершения анимации: это мгновенно ставит NPC.
+        QueueDelayedRtn(target);
     }
 
-    // Возвращаем нейтральное лицо
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
-
     return true;
 }
 
