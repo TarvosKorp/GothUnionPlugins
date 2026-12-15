@@ -1649,7 +1649,6 @@ void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
     if (main) {
         g_mainWorldPass = true;
         g_deferredWorldPrints.clear();
-        g_lastProjectFrame = -1;
         g_wayNetLineFlushPending = false;
         g_wayNetLineFlushFrame = -1;
         g_frame++;
