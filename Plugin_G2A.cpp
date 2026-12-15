@@ -245,7 +245,7 @@ static void RunConsole(const char* cmdText) {
     if (!wasVisible)
         zcon->Show();
 
-    zcon->Evaluate(zSTRING(cmdText));
+    int result = zcon->Evaluate(zSTRING(cmdText));
 
     // Для kill и toggle desktop консоль закрываем сразу (иначе ГГ остаётся заблокированным),
     // а для edit движок сам управляет окном
@@ -253,50 +253,21 @@ static void RunConsole(const char* cmdText) {
         zcon->Hide();
 
     ogame->game_testmode = oldMode;
+
+    cmd << "[zMiniPlugs] console '" << cmdText << "' -> " << result << endl;
 }
 
-// ---- Alt+F: edit focus (отложенный запуск) ----
-// Вручную команда работает потому, что консоль уже открыта несколько кадров. Повторяем это:
-// открываем консоль, ждём 3 кадра, возвращаем фокус (если потерян) и только тогда выполняем команду.
-static bool   g_editFocusPending = false;
-static int    g_editFocusWait    = 0;
-static zCVob* g_editFocusVob     = Null;
+// Alt+F / Alt+G: edit focus — так же, как Alt+B / Alt+K (прямой вызов с testmode); нужна цель в фокусе
+static void EditFocus(const char* keyName) {
+    cmd << "[zMiniPlugs] " << keyName << " pressed" << endl;
+    if (!player) return;
 
-static void StartEditFocus() {
-    if (!player || !zcon) return;
-
-    zCVob* vob = player->GetFocusVob();
-    if (!vob) {
+    if (!player->GetFocusVob()) {
         MiniPrint("edit focus: no focus");
         MiniLog("edit focus: no focus vob");
         return;
     }
-
-    g_editFocusVob = vob;
-    g_editFocusWait = 0;
-    g_editFocusPending = true;
-
-    if (!zcon->IsVisible())
-        zcon->Show();
-}
-
-static void ProcessPendingEditFocus() {
-    if (!g_editFocusPending) return;
-    if (++g_editFocusWait < 3) return;
-
-    g_editFocusPending = false;
-    if (!player || !zcon || !ogame) return;
-
-    if (!player->GetFocusVob() && g_editFocusVob)
-        player->SetFocusVob(g_editFocusVob);
-
-    int oldMode = ogame->game_testmode;
-    ogame->game_testmode = 1;
-    int result = zcon->Evaluate(zSTRING("edit focus"));
-    ogame->game_testmode = oldMode;
-
-    cmd << "[zMiniPlugs] edit focus -> " << result << endl;
-    g_editFocusVob = Null;
+    RunConsole("edit focus");
 }
 
 // Клавиша с автоповтором при удержании (K, F8). Возвращает true, если клавиша активна.
@@ -320,6 +291,17 @@ static bool PressRepeating(int key, unsigned long& lastTick) {
 static void ProcessMarvinKeys() {
     if (!ogame || !zinput) return;
 
+    // F и G отслеживаем независимо от zKeyToggled (его может «съесть» другой плагин раньше нас):
+    // берём и состояние игры, и сырое состояние клавиши Windows. Фронт считаем каждый кадр.
+    static bool prevF = false;
+    static bool prevG = false;
+    bool nowF  = zKeyPressed(KEY_F) || (GetAsyncKeyState('F') & 0x8000) != 0;
+    bool nowG  = zKeyPressed(KEY_G) || (GetAsyncKeyState('G') & 0x8000) != 0;
+    bool fEdge = nowF && !prevF;
+    bool gEdge = nowG && !prevG;
+    prevF = nowF;
+    prevG = nowG;
+
     // При открытой консоли буквы — это ввод текста.
     if (zcon && zcon->IsVisible()) return;
 
@@ -328,11 +310,12 @@ static void ProcessMarvinKeys() {
 
     if (alt) {
         // С Alt работают только комбинации; обычные клавиши ниже не обрабатываются.
-        if (zKeyToggled(KEY_B)) { RunConsole("edit abilities"); return; }
-        if (zKeyToggled(KEY_F)) { StartEditFocus();             return; }
-        if (zKeyToggled(KEY_R)) { ResurrectFocus();             return; }
-        if (zKeyToggled(KEY_K)) { RunConsole("kill");           return; }
-        if (zKeyToggled(KEY_T)) { RunConsole("toggle desktop"); return; }
+        if (zKeyToggled(KEY_B))             { RunConsole("edit abilities"); return; }
+        if (zKeyToggled(KEY_F) || fEdge)    { EditFocus("Alt+F");            return; }
+        if (zKeyToggled(KEY_G) || gEdge)    { EditFocus("Alt+G");            return; }
+        if (zKeyToggled(KEY_R))             { ResurrectFocus();              return; }
+        if (zKeyToggled(KEY_K))             { RunConsole("kill");            return; }
+        if (zKeyToggled(KEY_T))             { RunConsole("toggle desktop");  return; }
 
         // Штатные Alt+E, Alt+O, Alt+P, Alt+U
         if (!engineHandles) {
@@ -480,7 +463,6 @@ static void PollOptions() {
         if (!g_consoleAdds) {
             g_marvinKeysOn = false;
             g_controlPending = false;
-            g_editFocusPending = false;
         }
     }
 }
@@ -510,7 +492,6 @@ void Game_Loop() {
 
     if (g_consoleAdds) {
         ProcessPendingControl();
-        ProcessPendingEditFocus();
         if (g_marvinKeysOn)
             ProcessMarvinKeys();
     }
@@ -534,8 +515,6 @@ void Game_SaveEnd() {
 void LoadBegin() {
     g_strippedNpcs.DeleteList();
     g_controlPending = false;
-    g_editFocusPending = false;
-    g_editFocusVob = Null;
     g_delayedCount = 0;
 }
 void LoadEnd() {
