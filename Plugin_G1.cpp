@@ -1,7 +1,7 @@
 // zMiniPlugs — набор мини-плагинов на Union SDK (Gothic 1, Classic).
 // Порт с Plugin_G2A.cpp: те же опции, команды консоли и горячие клавиши.
 // Отличия от G2A: адреса хуков (G1 Classic), блокировка экрана статуса при Alt+B
-// и отдельная последовательность воскрешения NPC без скриптового ZS_Unconscious.
+// и штатное скриптовое состояние ZS_Unconscious при воскрешении NPC.
 //
 // Опции (секция [zMiniPlugs] в Gothic.ini):
 //   ImmortalOff — пока включён, NPC не бессмертны (бит NPC_FLAG_IMMORTAL снимается).
@@ -237,9 +237,8 @@ static bool ResurrectFocus() {
         target->state.ClearAIState();
         target->SetMovLock(0);
         oCNpcFocus::SetFocusMode(FOCUS_NORMAL);
-    } else if (target->IsHuman()) {
-        // Для людей используем штатный ZS_Unconscious: он выдерживает таймер
-        // бессознательности и вызывает AI_StandUp() в End.
+    } else {
+        // Для всех NPC используем одинаковое штатное состояние подъёма.
         // Флаг предотвращает повторную выдачу XP из B_UnconciousXP().
         // other/victim передаём только через StartAIState: прямое присваивание
         // полей состояния обходит управление ссылками zCObject.
@@ -249,10 +248,6 @@ static bool ResurrectFocus() {
         int zsUnconscious = parser ? parser->GetIndex("ZS_UNCONSCIOUS") : 0;
         if (zsUnconscious > 0)
             target->state.StartAIState(zsUnconscious, 0, 0, 1.0f, 0);
-    } else {
-        // ZS_Unconscious — человеческое состояние. Для монстров не запускаем
-        // его скриптовую XP-логику и сразу возвращаем обычный распорядок.
-        target->state.StartRtnState(1);
     }
 
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
