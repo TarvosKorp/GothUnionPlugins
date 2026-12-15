@@ -1646,15 +1646,6 @@ void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
 
     Ivk_World_Render(self, edx, cam);
 
-    // WayNet Line3D geometry is cached by zCLineCache. Flush it while the
-    // original scene and Z-buffer are still aligned, before either GPU flip.
-    // The engine's later flush then sees an empty cache.
-    if (main && FlipModeActive() && g_wayNetLineFlushPending &&
-        g_wayNetLineFlushFrame == g_frame && zlineCache && screen) {
-        zlineCache->Flush(screen);
-        g_wayNetLineFlushPending = false;
-    }
-
     // Как и ванильный GPU-FLIP, отражаем уже готовый мир до начала UI-фазы.
     // Не используем Present: там HUD/ImGui уже могут быть частью backbuffer.
     if (main && useScFlip) MirrorFrameFlip11Scene();
