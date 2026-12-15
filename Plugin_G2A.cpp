@@ -1479,10 +1479,17 @@ CInvoke<void(__fastcall*)(oCNpc*, void*, zCCamera*)> Ivk_Npc_ShowDebugInfo(0x007
 void __fastcall Hook_Npc_ShowDebugInfo(oCNpc* self, void* edx, zCCamera* cam) {
     // This engine method is the T-selected NPC overlay itself. The SDK's
     // oCGame declaration does not expose the internal debugNpc member.
-    const bool prev = g_inNpcDebugInfo;
-    if (MirrorOn()) g_inNpcDebugInfo = true;
+    const bool prevNpcDebug = g_inNpcDebugInfo;
+    const bool prevDebugHud = g_inDebugHudPass;
+    if (MirrorOn()) {
+        g_inNpcDebugInfo = true;
+        // ShowDebugInfo is the world-anchored T overlay, not G's fixed HUD.
+        // Let its text-creation hooks mirror coordinates while this call runs.
+        g_inDebugHudPass = false;
+    }
     Ivk_Npc_ShowDebugInfo(self, edx, cam);
-    g_inNpcDebugInfo = prev;
+    g_inDebugHudPass = prevDebugHud;
+    g_inNpcDebugInfo = prevNpcDebug;
 }
 
 void __fastcall Hook_Npc_ShowState(oCNpc* self, void* edx, int a, int b);
