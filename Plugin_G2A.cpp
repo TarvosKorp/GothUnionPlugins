@@ -1536,20 +1536,11 @@ void FlushDeferredWorldPrints() {
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s);
 CInvoke<zCViewText*(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_CreateText3(0x007AA2B0, &Hook_View_CreateText3, IvkEnabled(Engine_G2A));
 zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s) {
-    // Keep G's fixed HUD text in place; only mirror text anchored to a recent
-    // camera projection, using the same left/center alignment test as Print.
+    // Preserve the established CreateText3 behavior. Project-based filtering
+    // is needed for deferred Print calls, where G and fbbox share the same path.
     if (MirrorOn() && g_mainWorldPass && g_worldDepth > 0 && self) {
-        const int w = self->FontSize(const_cast<zSTRING&>(s));
-        bool isProjected = false;
-        if (g_lastProjectFrame == g_frame) {
-            const int projectedX = self->anx((int)(g_lastProjectX + 0.5f));
-            const int diffLeft = projectedX - x;
-            const int diffCenter = projectedX - (x + w / 2);
-            isProjected = (diffLeft >= -16 && diffLeft <= 16) ||
-                          (diffCenter >= -16 && diffCenter <= 16);
-        }
-        if (!g_inDebugHudPass && isProjected)
-            x = GoMirrorXVirtual(self, x, w);
+        int w = self->FontSize(const_cast<zSTRING&>(s));
+        if (!g_inDebugHudPass) x = GoMirrorXVirtual(self, x, w);
     }
     else {
         MaybeMirrorLabel(self, x, y, s);
