@@ -43,6 +43,8 @@ bool g_mainWorldPass = false;
 bool g_inDebugHudPass = false;       // G: HUD-debug keeps native screen positions
 bool g_mirrorScreenPrintX = false;   // T / waypoint labels use mirrored screen X
 bool g_inWayNetDraw = false;         // Scope waypoint line mirroring
+bool g_wayNetLineFlushPending = false;
+bool g_wayNetRendererDrawSeen = false;
 float g_lastProjectX = 0.0f;
 int g_lastProjectFrame = -1;
 
@@ -1376,7 +1378,7 @@ void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING c
         item.x = x;
         item.y = y;
         item.width = self->FontSize(const_cast<zSTRING&>(s));
-        int projectedX = (screen ? self->anx((int)(g_lastProjectX + 0.5f)) : x);
+        int projectedX = self->anx((int)(g_lastProjectX + 0.5f));
         item.mirrorX = !g_inDebugHudPass && g_lastProjectFrame == g_frame && abs(projectedX - x) <= 2;
         item.text = s;
         g_deferredWorldPrints.push_back(item);
@@ -1471,9 +1473,15 @@ CInvoke<void(__fastcall*)(zCWayNet*, void*, zCCamera*)> Ivk_WayNet_Draw(0x007AD8
 void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
     bool prev = g_inWayNetDraw;
     bool prevLabels = g_mirrorScreenPrintX;
+    bool prevDrawSeen = g_wayNetRendererDrawSeen;
+    g_wayNetRendererDrawSeen = false;
     g_inWayNetDraw = MirrorOn();
     g_mirrorScreenPrintX = MirrorOn();
     Ivk_WayNet_Draw(self, edx, cam);
+    // Immediate Line3D calls have already reached DrawLineZ; otherwise the
+    // line cache will be mirrored when it is flushed later in the frame.
+    if (g_wayNetRendererDrawSeen) g_wayNetLineFlushPending = false;
+    g_wayNetRendererDrawSeen = prevDrawSeen;
     g_mirrorScreenPrintX = prevLabels;
     g_inWayNetDraw = prev;
 }
@@ -1484,7 +1492,8 @@ void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
 void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color);
 CInvoke<void(__fastcall*)(zCRnd_D3D*, void*, float, float, float, float, float, float, zCOLOR)> Ivk_RndD3D_DrawLineZ(0x0064DB00, &Hook_RndD3D_DrawLineZ, IvkEnabled(Engine_G2A));
 void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color) {
-    if (MirrorOn() && FlipModeActive() && g_inWayNetDraw && zrenderer && zrenderer->vid_xdim > 0) {
+    if (MirrorOn() && FlipModeActive() && (g_inWayNetDraw || g_wayNetLineFlushPending) && zrenderer && zrenderer->vid_xdim > 0) {
+        if (g_inWayNetDraw) g_wayNetRendererDrawSeen = true;
         float width = (float)zrenderer->vid_xdim;
         x1 = width - x1;
         x2 = width - x2;
@@ -1492,14 +1501,21 @@ void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, floa
     Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
 }
 
-void __fastcall Hook_LineCache_Line(zCLineCache* self, void* edx, int x1, int y1, int x2, int y2, zCOLOR color);
-CInvoke<void(__fastcall*)(zCLineCache*, void*, int, int, int, int, zCOLOR)> Ivk_LineCache_Line(0x0050B320, &Hook_LineCache_Line, IvkEnabled(Engine_G2A));
-void __fastcall Hook_LineCache_Line(zCLineCache* self, void* edx, int x1, int y1, int x2, int y2, zCOLOR color) {
-    if (MirrorOn() && g_inWayNetDraw && screen) {
-        x1 = GoMirrorXVirtual(screen, x1, 0);
-        x2 = GoMirrorXVirtual(screen, x2, 0);
-    }
-    Ivk_LineCache_Line(self, edx, x1, y1, x2, y2, color);
+// Line3D is the actual waypoint-grid path in vanilla D3D7. Mark the cache
+// so a later Flush can keep the renderer-side X correction scoped correctly.
+void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags);
+CInvoke<void(__fastcall*)(zCLineCache*, void*, zVEC3 const&, zVEC3 const&, zCOLOR, int)> Ivk_LineCache_Line3D(0x0050B450, &Hook_LineCache_Line3D, IvkEnabled(Engine_G2A));
+void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags) {
+    if (MirrorOn() && FlipModeActive() && g_inWayNetDraw) g_wayNetLineFlushPending = true;
+    Ivk_LineCache_Line3D(self, edx, a, b, color, flags);
+}
+
+void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view);
+CInvoke<void(__fastcall*)(zCLineCache*, void*, zCViewBase*)> Ivk_LineCache_Flush(0x0050B3B0, &Hook_LineCache_Flush, IvkEnabled(Engine_G2A));
+void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view) {
+    bool pending = g_wayNetLineFlushPending;
+    Ivk_LineCache_Flush(self, edx, view);
+    if (pending) g_wayNetLineFlushPending = false;
 }
 
 // ───────────────────────── Клавиши: влево <-> вправо ─────────────────────────
