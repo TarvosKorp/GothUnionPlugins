@@ -209,7 +209,11 @@ bool MirrorAttachedZBuffer(IDirectDrawSurface7* renderTarget) {
     }
 
     BYTE* base = (BYTE*)d.lpSurface;
-    const DWORD bpp = d.ddpfPixelFormat.dwRGBBitCount;
+    // Z surfaces report their depth in dwZBufferBitDepth; some drivers also
+    // populate dwRGBBitCount, so retain it as a fallback.
+    const DWORD bpp = d.ddpfPixelFormat.dwZBufferBitDepth
+        ? d.ddpfPixelFormat.dwZBufferBitDepth
+        : d.ddpfPixelFormat.dwRGBBitCount;
     bool ok = d.dwWidth > 1 && (bpp == 16 || bpp == 24 || bpp == 32);
     if (ok && bpp == 32) {
         for (DWORD y = 0; y < d.dwHeight; ++y) {
