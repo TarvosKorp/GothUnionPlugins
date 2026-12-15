@@ -1456,9 +1456,13 @@ void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING c
         int projectedX = self->anx((int)(g_lastProjectX + 0.5f));
         bool projectedText = false;
         if (g_lastProjectFrame == g_frame) {
-            // Some 3D labels are left-aligned at the projection; fbbox instead
-            // centers its text around that point (x ~= projectedX - width/2).
-            projectedText = projectedX >= x - 4 && projectedX <= x + item.width + 4;
+            // 3D labels can start at the projection, while fbbox centers its
+            // text around it. Accept only those two anchor layouts.
+            int centeredAnchorX = x + item.width / 2;
+            int leftDelta = projectedX - x;
+            int centeredDelta = projectedX - centeredAnchorX;
+            projectedText = (leftDelta >= -4 && leftDelta <= 4) ||
+                            (centeredDelta >= -4 && centeredDelta <= 4);
         }
         bool routineText = IsRoutineNpcScreenLabel(self, x, y, s);
         item.mirrorX = !g_inDebugHudPass && (projectedText || routineText);
