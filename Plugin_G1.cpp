@@ -34,6 +34,10 @@ static const int MINI_NPC_FLAG_IMMORTAL = 1 << 1;
 // BS_LIE (упавший / лежащий)
 static const int MINI_BS_LIE = 12;
 
+// AIV_WASDEFEATEDBYSC из AI_Constants.d Gothic 1.
+// В ZS_Unconscious этот флаг не позволяет повторно начислить XP за победу над человеком.
+static const int MINI_AIV_WASDEFEATEDBYSC = 19;
+
 // Период автоповтора для K и F8 (мс)
 static const unsigned long MINI_REPEAT_MS = 50;
 
@@ -128,10 +132,13 @@ static void PressJ() {
 struct MiniDelayedRtn {
     oCNpc* npc;
     int    age;
+    int    wasDefeatedBySc;
 };
 
 static const int MINI_RTN_MIN_FRAMES = 20;
-static const int MINI_RTN_TIMEOUT    = 600;
+// ZS_Unconscious ждёт HAI_TIME_UNCONSCIOUS = 20 секунд до вызова End/AI_StandUp.
+// 600 кадров недостаточно на части конфигураций, поэтому оставляем запас.
+static const int MINI_RTN_TIMEOUT    = 1800;
 static const int MINI_MAX_DELAYED    = 16;
 static MiniDelayedRtn g_delayedRtns[MINI_MAX_DELAYED];
 static int g_delayedCount = 0;
@@ -140,12 +147,14 @@ static void QueueDelayedRtn(oCNpc* npc) {
     for (int i = 0; i < g_delayedCount; i++) {
         if (g_delayedRtns[i].npc == npc) {
             g_delayedRtns[i].age = 0;
+            g_delayedRtns[i].wasDefeatedBySc = npc->aiscriptvars[MINI_AIV_WASDEFEATEDBYSC];
             return;
         }
     }
     if (g_delayedCount >= MINI_MAX_DELAYED) return;
     g_delayedRtns[g_delayedCount].npc = npc;
     g_delayedRtns[g_delayedCount].age = 0;
+    g_delayedRtns[g_delayedCount].wasDefeatedBySc = npc->aiscriptvars[MINI_AIV_WASDEFEATEDBYSC];
     g_delayedCount++;
 }
 
@@ -164,6 +173,7 @@ static void ProcessDelayedRtns() {
         }
 
         int age = ++g_delayedRtns[i].age;
+        int oldWasDefeatedBySc = g_delayedRtns[i].wasDefeatedBySc;
         oCAniCtrl_Human* ac = npc->anictrl;
         bool risen = ac && !ac->IsFallen() && ac->IsStanding();
 
@@ -174,6 +184,7 @@ static void ProcessDelayedRtns() {
 
         RemoveDelayed(i);
         npc->state.ClearAIState();
+        npc->aiscriptvars[MINI_AIV_WASDEFEATEDBYSC] = oldWasDefeatedBySc;
         npc->state.StartRtnState(1);
     }
 }
@@ -208,13 +219,12 @@ static bool ResurrectFocus() {
     if (ac)
         ac->SetPhysicsEnabled(1);
 
-    // Сбрасываем события и задаём лежачее состояние, не запуская ZS_Unconscious.
+    // Сбрасываем старые события, задаём лежачее состояние и запускаем штатный AI-state.
+    // Именно ZS_Unconscious обслуживает лежачую фазу и вызывает AI_StandUp в End.
     target->attribute[0] = 1;
     target->ClearEM();
     target->SetBodyState(MINI_BS_LIE);
 
-    // Запускаем только S_FALLEN / S_FALLENB.
-    // Дальше NPC самостоятельно выбирает переход T_FALLEN_2_STAND по графу MDS.
     if (ac && model) {
         int fallenAni = deadB ? ac->s_fallenb : ac->s_fallen;
         if (fallenAni <= 0)
@@ -228,8 +238,17 @@ static bool ResurrectFocus() {
         target->SetMovLock(0);
         oCNpcFocus::SetFocusMode(FOCUS_NORMAL);
     } else {
-        // Не сбрасываем AI-state до завершения анимации: это мгновенно ставит NPC.
+        // Не выдаём ГГ роль победителя: ZS_Unconscious получает самого NPC как other/victim.
+        // Для человеческих NPC флаг AIV_WASDEFEATEDBYSC дополнительно блокирует B_UnconciousXP.
+        // Сохраняем исходный флаг и вернём его после штатного подъёма.
         QueueDelayedRtn(target);
+        target->aiscriptvars[MINI_AIV_WASDEFEATEDBYSC] = 1;
+        target->enemy = Null;
+        target->state.parOther = target;
+        target->state.parVictim = target;
+        int zsUnconscious = parser ? parser->GetIndex("ZS_UNCONSCIOUS") : 0;
+        if (zsUnconscious > 0)
+            target->state.StartAIState(zsUnconscious, 0, 0, 1.0f, 0);
     }
 
     target->StartFaceAni("S_NEUTRAL", 1.0f, -1.0f);
