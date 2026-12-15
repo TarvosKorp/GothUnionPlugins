@@ -1,43 +1,263 @@
 Мой ответ:
 
-Чёрт, мучаем это с тобой из другого чата и с GPT уже битый час, а без толку координата облачка T как не была отражена, так и остаётся. Координата надписи Fbbox тоже не отражена (была отражена, но починка отладки на кнопку G снова её поломала... Да и я бы уже конкретно на FBbox плюнул, его всё равно никто не использует). А включение отображения вэйпоинтов, надписи расположены корректно, сетка - тоже, но как только в эту сетку сделали отражение и глубины (чтобы перекрывающие её вобы и локация корректно отображались в зеркальном виде) - FPS падает с 50-60 до 30. как будто бы используется CPU. Но ведь у нас буквально там же реализована GPU версия отражения самого 3д-визуала, почему просто не использовать её же и не мучить FPS..? Как же вымотала эта хрень. НЕ пиши весь код, распиши только как это всё починить, но перед этим очень внимательно изучи API!
+А вот теперь я тебе скажу как оно на самом деле.
+1. Сетка вейпоинтов в ваниле тупо не зеркалится, вся, полностью соответствует неотражённому виду. (Очевидно, надписи расположены корректно)
+2. Она же в GD3D11 полностью отзеркалена.
+3. координаты T и Fbbox не отзеркалены. 
+
+Вот такие дела.
 
 Гемини:
+Вот код. Внутри собраны только изменённые и добавленные фрагменты для замены в исходнике:
+• Блок 1: добавлены g_lastProjectY и флаг g_wayNetRendererDrawSeen в глобальное состояние.
+• Блок 2: единый обработчик ProcessTextOutputX и хуки на все 4 метода вывода текста zCView (Print, PrintChars, CreateText, CreateText3) в связке с Hook_Camera_Project для корректного зеркалирования облачка T и меток fbbox без затрагивания статичного HUD клавиши G.
+• Блок 3: хук Hook_RndD3D_DrawLineZ для быстрого зеркалирования линий сетки вейпоинтов (Alt+U) в ванильном D3D7 без блокировки Z-буфера на CPU (сохраняя 60 FPS и не вмешиваясь в работу GD3D11).
+• Блок 4: очищенный Hook_World_Render без принудительного вызова zlineCache->Flush до переворота кадра.
 
-Причина сбоя в T, fbbox и падении FPS в Alt+U — в архитектурной ошибке: вы пытаетесь зеркалить отладочные элементы поодиночке после рендера мира или через медленный CPU-Lock Z-буфера, хотя все три задачи решаются без единого Lock() и костыльных хуков.
-Вот разбор по API движка ZenGin (Gothic II NotR G2A) и вашему коду:
+// ═══════════════════════════════════════════════════════════════════
+// zMirrorWorld V1.7.6 — ТОЛЬКО ИЗМЕНЁННЫЕ И ДОБАВЛЕННЫЕ БЛОКИ
+// Применять поверх последней версии файла (source: 3).
+// ═══════════════════════════════════════════════════════════════════
 
-1. Почему не отражается облачко клавиши T (REF:7...)
+// -------------------------------------------------------------------
+// БЛОК 1: Состояние (заменить блок переменных состояния вверху файла)
+// -------------------------------------------------------------------
+int  g_mode = MODE_OFF;
+int  g_failStreak = 0;
+int  g_frame = 0;
+bool g_uiPhase = false;
+int  g_worldDepth = 0;
+bool g_mainWorldPass = false;
+bool g_inDebugHudPass = false;       // G / T / fbbox pass
+bool g_inNpcDebugInfo = false;       // T: selected NPC debug overlay
+bool g_mirrorScreenPrintX = false;   // screen-space labels use mirrored screen X
+float g_lastProjectX = 0.0f;
+float g_lastProjectY = 0.0f;
+int g_lastProjectFrame = -1;
+bool g_inWayNetDraw = false;         // Scope waypoint line mirroring
+bool g_wayNetLineFlushPending = false;
+int g_wayNetLineFlushFrame = -1;
+bool g_wayNetRendererDrawSeen = false;
 
-• Где ошибка: Вы повесили хук на oCNpc::ShowDebugInfo (0x00740B00), но движок рисует облачко T не через zCView::Print (0x007A9A40).
-• Как работает API ZenGin: Внутри oCNpc::ShowDebugInfo для вывода 3D-привязанного текста (REF:, SL:, PH:, CDS:, имя состояния) движок использует класс zCView через метод zCView::Printwin / zCView::PrintCXY или прямую запись в zCViewText, либо вызывается oCGame::ShowDebugInfos (0x006C7FB0), который для T (debugNpc) ставит ваш же флаг g_inDebugHudPass = true!
-• Посмотрите на ваш код:
-	• oCNpc::ShowDebugInfo вызывается изнутри oCGame::ShowDebugInfos (0x006C7FB0).
-	• В Hook_Game_ShowDebugInfos вы ставите g_inDebugHudPass = true.
-	• Если текст T выводится через CreateText3 или MaybeMirrorLabel, ваш же код проверяет if (g_inDebugHudPass) return; — и сам себе запрещает отражать облачко T!
-	• Кроме того, oCNpc::ShowDebugInfo вызывает zCCamera::Project прямо перед печатью — на это можно опереться, но главное: снимите блокировку g_inDebugHudPass на время выполнения Hook_Npc_ShowDebugInfo (временно ставьте g_inDebugHudPass = false внутри Hook_Npc_ShowDebugInfo) и проверьте, через какой именно метод zCView печатает строки (Print 0x007A9A40, PrintTimed или CreateText3 0x007AA2B0) — сейчас в Hook_View_CreateText3 вообще нет проверки на g_inNpcDebugInfo.
 
-2. Почему просел FPS с 60 до 30 при Alt+U (и как сделать без CPU)
+// -------------------------------------------------------------------
+// БЛОК 2: Вспомогательная проверка 3D-проекции текста + все 4 хука вывода текста zCView
+// (заменить Hook_View_Print, FlushDeferredWorldPrints, Hook_View_CreateText3 и Hook_Camera_Project)
+// -------------------------------------------------------------------
+inline bool IsProjectedScreenPos(zCView* view, int x, int y, int width) {
+    if (!view || g_lastProjectFrame != g_frame) return false;
+    const int projX = view->anx((int)(g_lastProjectX + 0.5f));
+    const int projY = view->any((int)(g_lastProjectY + 0.5f));
+    const int dy = projY - y;
+    // По вертикали строка текста находится рядом с точкой проекции (или ниже для многострочного блока T)
+    if (dy < -250 || dy > 150) return false;
+    const int diffLeft = projX - x;
+    const int diffCenter = projX - (x + width / 2);
+    return (diffLeft >= -24 && diffLeft <= 24) || (diffCenter >= -24 && diffCenter <= 24);
+}
 
-• Где ошибка: В функции MirrorAttachedZBuffer вы вызываете zbuf->Lock(...) и в цикле на CPU переворачиваете миллионы пикселей буфера глубины каждый кадр. В D3D7 Lock() на Z-surface заставляет драйвер/видеокарту полностью остановить конвейер (pipeline stall), слить буфер из видеопамяти в оперативную и залить обратно. Это убивает FPS в два раза.
-• Почему нельзя просто сделать GPU Blt для Z-буфера: В Direct3D 7 аппаратный Blt для поверхностей с флагом DDSCAPS_ZBUFFER запрещён спецификацией D3D7 (возвращает DDERR_INVALIDPARAMS или не поддерживается драйвером).
-• Как сделать правильно (100% на GPU и без падения FPS):
-	• Сетка вейпоинтов (zCWayNet::Draw) рисуется как обычный 3D-объект во время zCWorld::Render, до того как ваш MirrorFrame переворачивает экран!
-	• Почему она сейчас у вас не переворачивается вместе со всем 3D-миром? Потому что zLineCache::Flush (отрисовка накопленных 3D-линий, адрес 0x0050B3B0) вызывается движком после zCWorld::Render (внутри oCGame::Render), когда экран уже перевёрнут!
-	• Решение: Перенесите вызов zlineCache.Flush(screen) внутрь Hook_World_Render — строго до MirrorFrame(true) (и до MirrorFrameFlip11Scene())!
-	• Когда zlineCache.Flush сработает до переворота кадра:
-		1. Z-буфер ещё не перевёрнут и полностью совпадает с 3D-миром.
-		2. Линии отрисуются с идеальным Z-тестом (стены и вобы корректно перекроют сетку).
-		3. Сразу после этого ваш GPU-FLIP / FLIP11 перевернёт готовую картинку вместе с сеткой на видеокарте за 0.1 мс.
-		4. Удалите полностью MirrorAttachedZBuffer, MirrorWayNetDepthOnce и инверсию x1/x2 в DrawLineZ — они станут не нужны, а FPS вернётся к 60.
+// Единая точка обработки координат текста для Print, PrintChars, CreateText и CreateText3
+bool ProcessTextOutputX(zCView* self, int& x, int y, zSTRING const& s, bool allowDefer) {
+    if (!MirrorOn() || !self) return false;
 
-3. Про fbbox (рамки объектов в Marvin)
+    const int w = self->FontSize(const_cast<zSTRING&>(s));
 
-• fbbox рисует рамки теми же 3D-линиями через zlineCache, поэтому перенос zlineCache.Flush внутрь Hook_World_Render автоматически починит и 3D-рамки fbbox с правильной глубиной, а подпись имени воба над рамкой в Hook_View_Print уже ловится через g_lastProjectFrame == g_frame (главное, чтобы g_inDebugHudPass не глушил её, если fbbox рисуется из ShowDebugInfos).
+    // 1. Явный проход облачка T (если сработал хук oCNpc::ShowDebugInfo)
+    if (g_inNpcDebugInfo) {
+        const bool mirrorNpcLine = (y < 6000);
+        if (allowDefer && g_mainWorldPass && g_worldDepth > 0) {
+            DeferredWorldPrint item;
+            item.view = self;
+            item.x = x;
+            item.y = y;
+            item.width = w;
+            item.mirrorX = mirrorNpcLine;
+            item.text = s;
+            g_deferredWorldPrints.push_back(item);
+            return true; // вывод отложен до FLIP
+        }
+        if (mirrorNpcLine) {
+            x = GoMirrorXVirtual(self, x, w);
+        }
+        return false;
+    }
 
-Итоговый план действий (3 правки):
+    // 2. Рендер внутри основного мира (до переворота кадра)
+    if (g_mainWorldPass && g_worldDepth > 0) {
+        const bool isProjected = IsProjectedScreenPos(self, x, y, w);
+        if (allowDefer) {
+            DeferredWorldPrint item;
+            item.view = self;
+            item.x = x;
+            item.y = y;
+            item.width = w;
+            item.mirrorX = !g_inDebugHudPass && isProjected;
+            item.text = s;
+            g_deferredWorldPrints.push_back(item);
+            return true; // вывод отложен до FLIP
+        }
+        if (!g_inDebugHudPass || isProjected) {
+            x = GoMirrorXVirtual(self, x, w);
+        }
+        return false;
+    }
 
-1. Для Alt+U (60 FPS): В Hook_World_Render перед MirrorFrame вызовите zlineCache.Flush(zrenderer->GetView()) (или screen), а весь код с MirrorAttachedZBuffer и Hook_RndD3D_DrawLineZ удалите.
-2. Для облачка T: В Hook_Npc_ShowDebugInfo временно сбрасывайте g_inDebugHudPass = false (и восстанавливайте после), а ветку if (MirrorOn() && g_inNpcDebugInfo) продублируйте в Hook_View_CreateText3 (или убедитесь, что g_inDebugHudPass больше не блокирует её).
-3. Для выравнивания строк облачка T: В Hook_View_Print для g_inNpcDebugInfo используйте фиксированную ширину блока (например, 1400 виртуальных единиц вместо FontSize(s)), чтобы все 5 строк (REF:, SL:, PH:, CDS:, состояние) оставались выровнены по левому краю единым столбцом, а не разъезжались лесенкой.
-Хочешь, я уточню точный вызов zlineCache.Flush в Union SDK (или проверим по твоим адресам 0x0050B3B0), чтобы не было повторной отрисовки линий в конце кадра?
+    // 3. Вне рендера мира, но внутри oCGame::ShowDebugInfos (G / T / fbbox):
+    //    зеркалим только те надписи, которые привязаны к 3D-проекции (T и fbbox),
+    //    оставляя статичный HUD клавиши G на месте.
+    if (g_inDebugHudPass) {
+        if (IsProjectedScreenPos(self, x, y, w)) {
+            x = GoMirrorXVirtual(self, x, w);
+        }
+        return false;
+    }
+
+    // 4. Штатный UI (фокусные имена, showRoutineNpc, вейпоинты и т.д.)
+    MaybeMirrorLabel(self, x, y, s);
+    return false;
+}
+
+void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING const& s);
+CInvoke<void(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_Print(0x007A9A40, &Hook_View_Print, IvkEnabled(Engine_G2A));
+void __fastcall Hook_View_Print(zCView* self, void* edx, int x, int y, zSTRING const& s) {
+    if (ProcessTextOutputX(self, x, y, s, true)) return;
+    Ivk_View_Print(self, edx, x, y, s);
+}
+
+void __fastcall Hook_View_PrintChars(zCView* self, void* edx, int x, int y, zSTRING const& s);
+CInvoke<void(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_PrintChars(0x007A9B10, &Hook_View_PrintChars, IvkEnabled(Engine_G2A));
+void __fastcall Hook_View_PrintChars(zCView* self, void* edx, int x, int y, zSTRING const& s) {
+    ProcessTextOutputX(self, x, y, s, false);
+    Ivk_View_PrintChars(self, edx, x, y, s);
+}
+
+void FlushDeferredWorldPrints() {
+    for (size_t i = 0; i < g_deferredWorldPrints.size(); ++i) {
+        const DeferredWorldPrint& item = g_deferredWorldPrints[i];
+        int x = (MirrorOn() && item.mirrorX) ? GoMirrorXVirtual(item.view, item.x, item.width) : item.x;
+        Ivk_View_Print(item.view, NULL, x, item.y, item.text);
+    }
+    g_deferredWorldPrints.clear();
+}
+
+zCViewText* __fastcall Hook_View_CreateText(zCView* self, void* edx, int x, int y, zSTRING const& s, float t, zCOLOR& col, int timed, int colored);
+CInvoke<zCViewText*(__fastcall*)(zCView*, void*, int, int, zSTRING const&, float, zCOLOR&, int, int)> Ivk_View_CreateText(0x007AA160, &Hook_View_CreateText, IvkEnabled(Engine_G2A));
+zCViewText* __fastcall Hook_View_CreateText(zCView* self, void* edx, int x, int y, zSTRING const& s, float t, zCOLOR& col, int timed, int colored) {
+    ProcessTextOutputX(self, x, y, s, false);
+    return Ivk_View_CreateText(self, edx, x, y, s, t, col, timed, colored);
+}
+
+zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s);
+CInvoke<zCViewText*(__fastcall*)(zCView*, void*, int, int, zSTRING const&)> Ivk_View_CreateText3(0x007AA2B0, &Hook_View_CreateText3, IvkEnabled(Engine_G2A));
+zCViewText* __fastcall Hook_View_CreateText3(zCView* self, void* edx, int x, int y, zSTRING const& s) {
+    ProcessTextOutputX(self, x, y, s, false);
+    return Ivk_View_CreateText3(self, edx, x, y, s);
+}
+
+void __fastcall Hook_Camera_Project(zCCamera* self, void* edx, zVEC3 const* const v, float& x, float& y);
+CInvoke<void(__fastcall*)(zCCamera*, void*, zVEC3 const* const, float&, float&)> Ivk_Camera_Project(0x00530030, &Hook_Camera_Project, IvkEnabled(Engine_G2A));
+void __fastcall Hook_Camera_Project(zCCamera* self, void* edx, zVEC3 const* const v, float& x, float& y) {
+    Ivk_Camera_Project(self, edx, v, x, y);
+    // Сохраняем последнюю 3D-проекцию и во время рендера мира, и во время ShowDebugInfos
+    if ((g_mainWorldPass && g_worldDepth > 0) || g_inDebugHudPass || g_inNpcDebugInfo) {
+        g_lastProjectX = x;
+        g_lastProjectY = y;
+        g_lastProjectFrame = g_frame;
+    }
+}
+
+
+// -------------------------------------------------------------------
+// БЛОК 3: Сетка вейпоинтов (Alt+U) для ванильного D3D7 (без CPU Lock Z-буфера = 60 FPS)
+// (заменить Hook_WayNet_Draw, Hook_LineCache_Line3D, Hook_LineCache_Flush и добавить Hook_RndD3D_DrawLineZ)
+// -------------------------------------------------------------------
+void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam);
+CInvoke<void(__fastcall*)(zCWayNet*, void*, zCCamera*)> Ivk_WayNet_Draw(0x007AD870, &Hook_WayNet_Draw, IvkEnabled(Engine_G2A));
+void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
+    bool prev = g_inWayNetDraw;
+    bool prevLabels = g_mirrorScreenPrintX;
+    bool prevDrawSeen = g_wayNetRendererDrawSeen;
+    g_wayNetRendererDrawSeen = false;
+    g_inWayNetDraw = MirrorOn();
+    g_mirrorScreenPrintX = MirrorOn();
+    Ivk_WayNet_Draw(self, edx, cam);
+    if (g_wayNetRendererDrawSeen) g_wayNetLineFlushPending = false;
+    g_wayNetRendererDrawSeen = prevDrawSeen;
+    g_mirrorScreenPrintX = prevLabels;
+    g_inWayNetDraw = prev;
+}
+
+void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color);
+CInvoke<void(__fastcall*)(zCRnd_D3D*, void*, float, float, float, float, float, float, zCOLOR)> Ivk_RndD3D_DrawLineZ(0x0064DB00, &Hook_RndD3D_DrawLineZ, IvkEnabled(Engine_G2A));
+void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color) {
+    // В GD3D11 сетка уже отражается шейдером сцены; в ванильном D3D7 зеркалим X линий без CPU Lock Z-буфера
+    if (MirrorOn() && FlipModeActive() && (g_inWayNetDraw || (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame)) && zrenderer && zrenderer->vid_xdim > 0) {
+        if (g_inWayNetDraw) g_wayNetRendererDrawSeen = true;
+        float width = (float)zrenderer->vid_xdim;
+        x1 = width - x1;
+        x2 = width - x2;
+    }
+    Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
+}
+
+void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags);
+CInvoke<void(__fastcall*)(zCLineCache*, void*, zVEC3 const&, zVEC3 const&, zCOLOR, int)> Ivk_LineCache_Line3D(0x0050B450, &Hook_LineCache_Line3D, IvkEnabled(Engine_G2A));
+void __fastcall Hook_LineCache_Line3D(zCLineCache* self, void* edx, zVEC3 const& a, zVEC3 const& b, zCOLOR color, int flags) {
+    if (MirrorOn() && FlipModeActive() && g_inWayNetDraw) {
+        g_wayNetLineFlushPending = true;
+        g_wayNetLineFlushFrame = g_frame;
+    }
+    Ivk_LineCache_Line3D(self, edx, a, b, color, flags);
+}
+
+void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view);
+CInvoke<void(__fastcall*)(zCLineCache*, void*, zCViewBase*)> Ivk_LineCache_Flush(0x0050B3B0, &Hook_LineCache_Flush, IvkEnabled(Engine_G2A));
+void __fastcall Hook_LineCache_Flush(zCLineCache* self, void* edx, zCViewBase* view) {
+    bool pending = g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame;
+    Ivk_LineCache_Flush(self, edx, view);
+    if (pending) g_wayNetLineFlushPending = false;
+}
+
+
+// -------------------------------------------------------------------
+// БЛОК 4: Hook_World_Render (убрать принудительный вызов zlineCache->Flush перед FLIP)
+// -------------------------------------------------------------------
+void __fastcall Hook_World_Render(zCWorld* self, void* edx, zCCamera& cam) {
+    bool main = IsMainWorld(self);
+    bool prevUi = g_uiPhase;
+    bool prevMainWorldPass = g_mainWorldPass;
+    bool useFlip = FlipModeActive();                        // GPU-FLIP (ванилла)
+    bool useScFlip = IsScreenFlipActive();                  // FLIP11 (GD3D11)
+
+    if (useScFlip) AcquireD3D11();
+
+    g_uiPhase = false;
+    g_worldDepth++;
+    if (main) {
+        g_mainWorldPass = true;
+        g_deferredWorldPrints.clear();
+        g_wayNetLineFlushPending = false;
+        g_wayNetLineFlushFrame = -1;
+        g_frame++;
+        g_frameMapOpen = MirrorOn() && MapOnScreenNow();
+    }
+
+    Ivk_World_Render(self, edx, cam);
+
+    // Как и ванильный GPU-FLIP, отражаем уже готовый мир до начала UI-фазы.
+    if (main && useScFlip) MirrorFrameFlip11Scene();
+
+    g_worldDepth--;
+    if (main) {
+        if (useFlip) MirrorFrame(true);
+        FlushDeferredWorldPrints();
+        g_mainWorldPass = prevMainWorldPass;
+        g_uiPhase = true;
+    }
+    else {
+        g_uiPhase = prevUi;
+        g_mainWorldPass = prevMainWorldPass;
+    }
+}
+
+
