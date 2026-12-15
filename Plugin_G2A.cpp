@@ -1325,7 +1325,7 @@ inline bool ShouldMirrorLabel() {
 }
 
 void MaybeMirrorLabel(zCView* self, int& x, const zSTRING& s) {
-    if (!ShouldMirrorLabel() || !self) return;
+    if (!ShouldMirrorLabel() || !self || g_inDebugHudPass) return;
     if (!g_inDebugHudPass && g_mirrorScreenPrintX && self == screen) {
         int w = self->FontSize(const_cast<zSTRING&>(s));
         x = GoMirrorXVirtual(self, x, w);
@@ -1431,8 +1431,11 @@ void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam);
 CInvoke<void(__fastcall*)(zCWayNet*, void*, zCCamera*)> Ivk_WayNet_Draw(0x007AD870, &Hook_WayNet_Draw, IvkEnabled(Engine_G2A));
 void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
     bool prev = g_inWayNetDraw;
+    bool prevLabels = g_mirrorScreenPrintX;
     g_inWayNetDraw = MirrorOn();
+    g_mirrorScreenPrintX = MirrorOn();
     Ivk_WayNet_Draw(self, edx, cam);
+    g_mirrorScreenPrintX = prevLabels;
     g_inWayNetDraw = prev;
 }
 
