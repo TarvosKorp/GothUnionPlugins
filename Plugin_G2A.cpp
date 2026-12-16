@@ -1499,13 +1499,32 @@ void __fastcall Hook_WayNet_Draw(zCWayNet* self, void* edx, zCCamera* cam) {
 void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color);
 CInvoke<void(__fastcall*)(zCRnd_D3D*, void*, float, float, float, float, float, float, zCOLOR)> Ivk_RndD3D_DrawLineZ(0x0064DB00, &Hook_RndD3D_DrawLineZ, IvkEnabled(Engine_G2A));
 void __fastcall Hook_RndD3D_DrawLineZ(zCRnd_D3D* self, void* edx, float x1, float y1, float z1, float x2, float y2, float z2, zCOLOR color) {
-    if (MirrorOn() && FlipModeActive() && (g_inWayNetDraw || (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame)) && zrenderer && zrenderer->vid_xdim > 0) {
+    bool waypointGrid = MirrorOn() && FlipModeActive() &&
+        (g_inWayNetDraw || (g_wayNetLineFlushPending && g_wayNetLineFlushFrame == g_frame));
+
+    if (waypointGrid) {
         if (g_inWayNetDraw) g_wayNetRendererDrawSeen = true;
-        float width = (float)zrenderer->vid_xdim;
-        x1 = width - x1;
-        x2 = width - x2;
+        if (zrenderer && zrenderer->vid_xdim > 0) {
+            float width = (float)zrenderer->vid_xdim;
+            x1 = width - x1;
+            x2 = width - x2;
+        }
     }
+
+    // Waypoint grid is an overlay: ignore scene depth so meshes cannot
+    // produce partially occluded / incorrectly clipped grid segments.
+    IDirect3DDevice7* dev = waypointGrid ? zCRnd_D3D::xd3d_pd3dDevice7 : NULL;
+    DWORD oldZEnable = TRUE;
+    bool restoreZEnable = false;
+    if (dev && SUCCEEDED(dev->GetRenderState(D3DRENDERSTATE_ZENABLE, &oldZEnable)) &&
+        SUCCEEDED(dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE))) {
+        restoreZEnable = true;
+    }
+
     Ivk_RndD3D_DrawLineZ(self, edx, x1, y1, z1, x2, y2, z2, color);
+
+    if (restoreZEnable)
+        dev->SetRenderState(D3DRENDERSTATE_ZENABLE, oldZEnable);
 }
 
 // Line3D is the actual waypoint-grid path in vanilla D3D7. Mark the cache
